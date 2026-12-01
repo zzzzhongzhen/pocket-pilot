@@ -1,0 +1,16 @@
+{
+  "destructive-git-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./scripts/guard_destructive_git.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
