@@ -2,13 +2,39 @@
 PocketPilot Backend — FastAPI 入口
 结构: api/routes → agent/graph → tools/* → memory/*
 """
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+
+from app.api.chat import router as chat_router
+
+
+load_dotenv()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    """初始化并在应用关闭时释放 SQLite Checkpointer。"""
+    data_dir = Path(__file__).resolve().parents[1] / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    database_path = data_dir / "checkpoints.db"
+
+    async with AsyncSqliteSaver.from_conn_string(str(database_path)) as checkpointer:
+        await checkpointer.setup()
+        app.state.checkpointer = checkpointer
+        yield
+
 
 app = FastAPI(
     title="PocketPilot Backend",
     description="Hybrid edge-cloud action & schedule agent",
     version="0.1.0",
+    lifespan=lifespan,
 )
 
 app.add_middleware(
@@ -19,10 +45,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
 @app.get("/health")
-async def health():
+async def health() -> dict[str, str]:
     return {"status": "ok", "version": "0.1.0"}
 
-# TODO Milestone 1: 在这里挂载 SSE 对话路由
-# from app.api.chat import router as chat_router
-# app.include_router(chat_router, prefix="/api/v1")
+
+app.include_router(chat_router, prefix="/api/v1")
