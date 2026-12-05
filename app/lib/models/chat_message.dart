@@ -1,0 +1,77 @@
+enum ChatRole { user, assistant }
+
+/// 单次工具调用记录（用于对话气泡内展示工具卡片）。
+class ToolCallRecord {
+  const ToolCallRecord({
+    required this.tool,
+    required this.args,
+    this.result,
+    this.isCompleted = false,
+  });
+
+  final String tool;
+  final Map<String, dynamic> args;
+  final String? result;
+  final bool isCompleted;
+
+  ToolCallRecord copyWith({
+    String? result,
+    bool? isCompleted,
+  }) {
+    return ToolCallRecord(
+      tool: tool,
+      args: args,
+      result: result ?? this.result,
+      isCompleted: isCompleted ?? this.isCompleted,
+    );
+  }
+}
+
+/// 不可变消息实体，配合 Riverpod 触发精准局部刷新。
+class ChatMessage {
+  const ChatMessage({
+    required this.id,
+    required this.role,
+    required this.text,
+    this.toolCalls = const [],
+    this.source,
+    this.latencyMs,
+    this.isStreaming = false,
+    this.isStopped = false,
+    this.errorMessage,
+  });
+
+  final String id;
+  final ChatRole role;
+  final String text;
+  final List<ToolCallRecord> toolCalls;
+
+  /// 处理来源标签：`cloud`（云端协同）或后续 M2 的 `local`（本地离线）。
+  final String? source;
+  final int? latencyMs;
+  final bool isStreaming;
+  final bool isStopped;
+  final String? errorMessage;
+
+  ChatMessage copyWith({
+    String? text,
+    List<ToolCallRecord>? toolCalls,
+    String? source,
+    int? latencyMs,
+    bool? isStreaming,
+    bool? isStopped,
+    String? errorMessage,
+  }) {
+    return ChatMessage(
+      id: id,
+      role: role,
+      text: text ?? this.text,
+      toolCalls: toolCalls ?? this.toolCalls,
+      source: source ?? this.source,
+      latencyMs: latencyMs ?? this.latencyMs,
+      isStreaming: isStreaming ?? this.isStreaming,
+      isStopped: isStopped ?? this.isStopped,
+      errorMessage: errorMessage ?? this.errorMessage,
+    );
+  }
+}

@@ -1,0 +1,165 @@
+import 'dart:convert';
+
+/// 与后端 `docs/milestones/M1-云端流式通车/API.md` 严格 1:1 对应的 6 类结构化 SSE 事件。
+/// 使用 Dart 3 `sealed class`（≈ Swift 带关联值的 enum），让 switch 在编译期做穷尽检查。
+sealed class SseEvent {
+  const SseEvent({required this.eventId, required this.runId});
+
+  final int eventId;
+  final String runId;
+
+  /// 将单帧 SSE 的 `id` / `event` / `data` 字段解析为强类型事件对象。
+  /// 遇到空数据、非法 JSON 或未知事件类型时返回 null（调用方安全忽略）。
+  static SseEvent? fromFrame({
+    required String id,
+    required String event,
+    required String data,
+  }) {
+    if (event.isEmpty || data.isEmpty) {
+      return null;
+    }
+
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(data);
+    } on FormatException {
+      return null;
+    }
+    if (decoded is! Map<String, dynamic>) {
+      return null;
+    }
+
+    final eventId = int.tryParse(id.trim()) ?? 0;
+    final runId = decoded['run_id']?.toString() ?? '';
+    final rawPayload = decoded['payload'];
+    final payload = rawPayload is Map<String, dynamic>
+        ? rawPayload
+        : <String, dynamic>{};
+
+    return switch (event.trim()) {
+      'status' => StatusEvent(
+        eventId: eventId,
+        runId: runId,
+        stage: payload['stage']?.toString() ?? 'thinking',
+      ),
+      'tool_start' => ToolStartEvent(
+        eventId: eventId,
+        runId: runId,
+        tool: payload['tool']?.toString() ?? 'unknown',
+        args: payload['args'] is Map<String, dynamic>
+            ? payload['args'] as Map<String, dynamic>
+            : <String, dynamic>{},
+      ),
+      'tool_end' => ToolEndEvent(
+        eventId: eventId,
+        runId: runId,
+        tool: payload['tool']?.toString() ?? 'unknown',
+        result: payload['result']?.toString() ?? '',
+      ),
+      'delta' => DeltaEvent(
+        eventId: eventId,
+        runId: runId,
+        text: payload['text']?.toString() ?? '',
+      ),
+      'error' => ErrorEvent(
+        eventId: eventId,
+        runId: runId,
+        code: payload['code']?.toString() ?? 'INTERNAL',
+        message: payload['message']?.toString() ?? '服务开小差了，请稍后重试。',
+      ),
+      'done' => _parseDone(eventId: eventId, runId: runId, payload: payload),
+      _ => null,
+    };
+  }
+
+  static DoneEvent _parseDone({
+    required int eventId,
+    required String runId,
+    required Map<String, dynamic> payload,
+  }) {
+    final usage = payload['usage'];
+    final usageMap = usage is Map<String, dynamic>
+        ? usage
+        : <String, dynamic>{};
+    return DoneEvent(
+      eventId: eventId,
+      runId: runId,
+      source: payload['source']?.toString() ?? 'cloud',
+      latencyMs: (payload['latency_ms'] as num?)?.toInt() ?? 0,
+      promptTokens: (usageMap['prompt_tokens'] as num?)?.toInt() ?? 0,
+      completionTokens: (usageMap['completion_tokens'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+final class StatusEvent extends SseEvent {
+  const StatusEvent({
+    required super.eventId,
+    required super.runId,
+    required this.stage,
+  });
+
+  final String stage;
+}
+
+final class ToolStartEvent extends SseEvent {
+  const ToolStartEvent({
+    required super.eventId,
+    required super.runId,
+    required this.tool,
+    required this.args,
+  });
+
+  final String tool;
+  final Map<String, dynamic> args;
+}
+
+final class ToolEndEvent extends SseEvent {
+  const ToolEndEvent({
+    required super.eventId,
+    required super.runId,
+    required this.tool,
+    required this.result,
+  });
+
+  final String tool;
+  final String result;
+}
+
+final class DeltaEvent extends SseEvent {
+  const DeltaEvent({
+    required super.eventId,
+    required super.runId,
+    required this.text,
+  });
+
+  final String text;
+}
+
+final class ErrorEvent extends SseEvent {
+  const ErrorEvent({
+    required super.eventId,
+    required super.runId,
+    required this.code,
+    required this.message,
+  });
+
+  final String code;
+  final String message;
+}
+
+final class DoneEvent extends SseEvent {
+  const DoneEvent({
+    required super.eventId,
+    required super.runId,
+    required this.source,
+    required this.latencyMs,
+    required this.promptTokens,
+    required this.completionTokens,
+  });
+
+  final String source;
+  final int latencyMs;
+  final int promptTokens;
+  final int completionTokens;
+}

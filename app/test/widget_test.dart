@@ -1,30 +1,89 @@
-// This is a basic Flutter widget test.
-//
-// To perform an interaction with a widget in your test, use the WidgetTester
-// utility in the flutter_test package. For example, you can send tap and scroll
-// gestures. You can also use WidgetTester to find child widgets in the widget
-// tree, read text, and verify that the values of widget properties are correct.
+import 'dart:async';
 
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-
 import 'package:pocket_pilot/main.dart';
+import 'package:pocket_pilot/models/chat_event.dart';
+import 'package:pocket_pilot/providers/chat_provider.dart';
+import 'package:pocket_pilot/services/chat_engine.dart';
+
+class _FakeChatEngine implements ChatEngine {
+  @override
+  ChatStreamHandle sendMessage({
+    required String userId,
+    required String threadId,
+    required String message,
+  }) {
+    final controller = StreamController<SseEvent>();
+    Future<void>.microtask(() async {
+      controller.add(
+        const StatusEvent(eventId: 1, runId: 'r1', stage: 'thinking'),
+      );
+      controller.add(
+        const ToolStartEvent(
+          eventId: 2,
+          runId: 'r1',
+          tool: 'get_weather',
+          args: {'city': '深圳'},
+        ),
+      );
+      controller.add(
+        const ToolEndEvent(
+          eventId: 3,
+          runId: 'r1',
+          tool: 'get_weather',
+          result: '深圳当前气温 24°C',
+        ),
+      );
+      controller.add(
+        const DeltaEvent(eventId: 4, runId: 'r1', text: '深圳今天24°C。'),
+      );
+      controller.add(
+        const DoneEvent(
+          eventId: 5,
+          runId: 'r1',
+          source: 'cloud',
+          latencyMs: 1200,
+          promptTokens: 20,
+          completionTokens: 10,
+        ),
+      );
+      await controller.close();
+    });
+    return ChatStreamHandle(
+      stream: controller.stream,
+      cancel: () async {
+        if (!controller.isClosed) {
+          await controller.close();
+        }
+      },
+    );
+  }
+}
 
 void main() {
-  testWidgets('Counter increments smoke test', (WidgetTester tester) async {
-    // Build our app and trigger a frame.
-    await tester.pumpWidget(const MyApp());
+  testWidgets('HomeChatPage sends message and renders streamed tool card & reply', (
+    WidgetTester tester,
+  ) async {
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          chatEngineProvider.overrideWithValue(_FakeChatEngine()),
+        ],
+        child: const PocketPilotApp(),
+      ),
+    );
 
-    // Verify that our counter starts at 0.
-    expect(find.text('0'), findsOneWidget);
-    expect(find.text('1'), findsNothing);
+    expect(find.text('PocketPilot'), findsOneWidget);
 
-    // Tap the '+' icon and trigger a frame.
-    await tester.tap(find.byIcon(Icons.add));
-    await tester.pump();
+    await tester.enterText(find.byType(TextField), '深圳天气怎么样');
+    await tester.tap(find.text('发送'));
+    await tester.pumpAndSettle();
 
-    // Verify that our counter has incremented.
-    expect(find.text('0'), findsNothing);
-    expect(find.text('1'), findsOneWidget);
+    expect(find.text('深圳天气怎么样'), findsOneWidget);
+    expect(find.text('已调用 get_weather'), findsOneWidget);
+    expect(find.text('深圳今天24°C。'), findsOneWidget);
+    expect(find.text('云端协同 · 1.2s'), findsOneWidget);
   });
 }
