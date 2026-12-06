@@ -7,28 +7,28 @@ import '../config/app_config.dart';
 import '../models/chat_event.dart';
 import 'chat_engine.dart';
 
+class _HttpStatusException extends http.ClientException {
+  _HttpStatusException(this.statusCode, super.message, [super.uri]);
+
+  final int statusCode;
+
+  bool get isClientError => statusCode >= 400 && statusCode < 500;
+}
+
 /// M1 核心难点：将 HTTP 原始字节流 (`Stream<List<int>>`) 解析为强类型 [SseEvent] 流。
-///
-/// 为什么不能把每个 chunk 直接 `utf8.decode(chunk)` 后 `split('\n\n')`？
-/// 1. TCP 随时会把一个 3 字节中文 UTF-8 字符从中间劈开分到两个 chunk，直接 decode 会乱码抛异常；
-/// 2. TCP 粘包/半包会导致一个 chunk 里包含 1.5 帧或 0.3 帧，必须按行缓冲，遇到空行才提交一帧。
 class SseFrameParser {
   const SseFrameParser._();
 
-  /// 将原始字节流转换为结构化 [SseEvent] 流。
+  /// 将原始字节流转换为结构化 [SseEvent] 流（处理中文 UTF-8 跨 chunk 与粘包/半包）。
   static Stream<SseEvent> parse(Stream<List<int>> byteStream) async* {
-    // ① 流式解码管线：utf8.decoder 内部会缓存被劈开的半个中文字节，
-    //    LineSplitter 内部会缓存半行，并兼容 \n / \r\n。
     final lines = byteStream
         .transform(utf8.decoder)
         .transform(const LineSplitter());
 
-    // ② 当前帧的缓冲区（一帧 = 若干行 + 一个空行）
     var currentId = '';
     var currentEvent = '';
     final dataLines = <String>[];
 
-    // 把缓冲区里攒好的一帧转成事件，并清空缓冲区
     SseEvent? flushFrame() {
       SseEvent? parsed;
       if (currentEvent.isNotEmpty && dataLines.isNotEmpty) {
@@ -44,14 +44,11 @@ class SseFrameParser {
       return parsed;
     }
 
-    // ③ 逐行处理
     await for (final line in lines) {
       if (line.isEmpty) {
-        // 空行 = 一帧结束
         final parsed = flushFrame();
         if (parsed != null) yield parsed;
       } else if (line.startsWith(':')) {
-        // 心跳 / 注释行，忽略
         continue;
       } else if (line.startsWith('id:')) {
         currentId = line.substring(3).trim();
@@ -64,81 +61,197 @@ class SseFrameParser {
       }
     }
 
-    // ④ 流结束但最后一帧没跟空行时，补交最后一帧
     final trailing = flushFrame();
     if (trailing != null) yield trailing;
   }
 }
 
-/// M1 云端 SSE 引擎实现：对接后端 `POST /api/v1/chat`。
+/// M1/M3 云端 SSE 引擎实现：
+/// - 对接 `POST /api/v1/chat`（带 15s 响应头连接超时防黑洞网络卡死）；
+/// - 弱网断流自动携带 `Last-Event-ID` 续传 `GET /api/v1/runs/{run_id}/events`（遇 404/4xx 立即止损不空转）；
+/// - 点击【停止】0ms 立即关闭本地连接并打断退避，同时异步通知后端 `POST /runs/{run_id}/cancel`。
 class SseChatClient implements ChatEngine {
   SseChatClient({
     String? baseUrl,
     http.Client Function()? clientFactory,
+    this.maxResumeAttempts = 2,
+    this.resumeBackoff = const Duration(milliseconds: 350),
+    this.connectTimeout = const Duration(seconds: 15),
   }) : _baseUrl = baseUrl ?? AppConfig.apiBaseUrl,
        _clientFactory = clientFactory ?? http.Client.new;
 
   final String _baseUrl;
   final http.Client Function() _clientFactory;
+  final int maxResumeAttempts;
+  final Duration resumeBackoff;
+  final Duration connectTimeout;
 
   @override
   ChatStreamHandle sendMessage({
     required String userId,
     required String threadId,
     required String message,
+    List<String> memoryContext = const [],
   }) {
-    final client = _clientFactory();
+    http.Client? activeClient;
     final controller = StreamController<SseEvent>();
+    final cancelCompleter = Completer<void>();
     var isCancelled = false;
+    String? activeRunId;
+    var lastEventId = 0;
+
+    Future<void> notifyServerCancel(String runId) async {
+      final cancelClient = _clientFactory();
+      try {
+        await cancelClient
+            .post(Uri.parse('$_baseUrl/api/v1/runs/$runId/cancel'))
+            .timeout(const Duration(seconds: 2));
+      } catch (_) {
+        // 取消通知失败不影响本地立即止损
+      } finally {
+        cancelClient.close();
+      }
+    }
 
     Future<void> cancel() async {
       if (isCancelled) return;
       isCancelled = true;
-      // 直接关闭底层 HTTP 连接，促使后端触发 is_disconnected() / CancelledError 止损
-      client.close();
+      if (!cancelCompleter.isCompleted) {
+        cancelCompleter.complete();
+      }
+      activeClient?.close();
+      activeClient = null;
       if (!controller.isClosed) {
         await controller.close();
+      }
+      // 异步 fire-and-forget 通知后端止损，绝不让点击【停止】阻塞 UI 2 秒
+      final rid = activeRunId;
+      if (rid != null && rid.isNotEmpty) {
+        unawaited(notifyServerCancel(rid));
+      }
+    }
+
+    Future<({bool terminal, int emittedCount})> consumeStream(http.Request request) async {
+      final client = _clientFactory();
+      activeClient = client;
+      var reachedTerminal = false;
+      var emitted = 0;
+      try {
+        final response = await client.send(request).timeout(connectTimeout);
+        if (response.statusCode != 200) {
+          final body = await response.stream.bytesToString();
+          throw _HttpStatusException(
+            response.statusCode,
+            response.statusCode == 404
+                ? '续传会话已过期（404），请点击重试重新生成。'
+                : '服务端返回异常状态码 ${response.statusCode}${body.isNotEmpty ? ': $body' : ''}',
+            request.url,
+          );
+        }
+
+        await for (final event in SseFrameParser.parse(response.stream)) {
+          if (isCancelled || controller.isClosed) {
+            return (terminal: true, emittedCount: emitted);
+          }
+          if (event.runId.isNotEmpty) {
+            activeRunId = event.runId;
+          }
+          if (event.eventId > 0) {
+            if (event.eventId <= lastEventId) {
+              continue;
+            }
+            lastEventId = event.eventId;
+          }
+          emitted += 1;
+          controller.add(event);
+          if (event is DoneEvent || event is ErrorEvent) {
+            reachedTerminal = true;
+          }
+        }
+        return (terminal: reachedTerminal, emittedCount: emitted);
+      } finally {
+        client.close();
+        if (identical(activeClient, client)) {
+          activeClient = null;
+        }
       }
     }
 
     Future<void> run() async {
       try {
-        final uri = Uri.parse('$_baseUrl/api/v1/chat');
-        final request = http.Request('POST', uri)
+        final initialReq = http.Request('POST', Uri.parse('$_baseUrl/api/v1/chat'))
           ..headers['Content-Type'] = 'application/json'
           ..headers['Accept'] = 'text/event-stream'
           ..body = jsonEncode({
             'user_id': userId,
             'thread_id': threadId,
             'message': message,
+            if (memoryContext.isNotEmpty) 'memory_context': memoryContext,
           });
 
-        final response = await client.send(request);
-        if (response.statusCode != 200) {
-          final body = await response.stream.bytesToString();
-          if (!isCancelled && !controller.isClosed) {
-            controller.addError(
-              http.ClientException(
-                '服务端返回异常状态码 ${response.statusCode}${body.isNotEmpty ? ': $body' : ''}',
-                uri,
-              ),
-            );
-          }
-          return;
+        var done = false;
+        Object? lastError;
+        StackTrace? lastStack;
+
+        try {
+          final result = await consumeStream(initialReq);
+          done = result.terminal;
+        } catch (err, st) {
+          lastError = err;
+          lastStack = st;
         }
 
-        await for (final event in SseFrameParser.parse(response.stream)) {
-          if (isCancelled || controller.isClosed) {
-            break;
+        // 初始请求如果是 4xx 客户端错误，直接失败不进续传
+        final initialClientErr = lastError is _HttpStatusException && lastError.isClientError;
+
+        var attempt = 0;
+        while (!done &&
+            !initialClientErr &&
+            !isCancelled &&
+            !controller.isClosed &&
+            activeRunId != null &&
+            attempt < maxResumeAttempts) {
+          attempt += 1;
+          // 退避等待可被 cancel() 立即打断
+          await Future.any<void>([
+            Future<void>.delayed(resumeBackoff * attempt),
+            cancelCompleter.future,
+          ]);
+          if (isCancelled || controller.isClosed) break;
+
+          final resumeReq = http.Request(
+            'GET',
+            Uri.parse('$_baseUrl/api/v1/runs/$activeRunId/events'),
+          )
+            ..headers['Accept'] = 'text/event-stream'
+            ..headers['Last-Event-ID'] = '$lastEventId';
+
+          try {
+            lastError = null;
+            lastStack = null;
+            final result = await consumeStream(resumeReq);
+            done = result.terminal;
+            // 服务端 200 正常关流但未产出任何新帧（例如服务端已被取消），不再空转重试
+            if (!done && result.emittedCount == 0) {
+              break;
+            }
+          } on _HttpStatusException catch (err, st) {
+            lastError = err;
+            lastStack = st;
+            if (err.isClientError) {
+              // 404/422 立即快速失败，绝不白等重试
+              break;
+            }
+          } catch (err, st) {
+            lastError = err;
+            lastStack = st;
           }
-          controller.add(event);
         }
-      } catch (error, stackTrace) {
-        if (!isCancelled && !controller.isClosed) {
-          controller.addError(error, stackTrace);
+
+        if (!done && lastError != null && !isCancelled && !controller.isClosed) {
+          controller.addError(lastError, lastStack);
         }
       } finally {
-        client.close();
         if (!controller.isClosed) {
           await controller.close();
         }

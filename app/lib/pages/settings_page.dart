@@ -32,8 +32,14 @@ class SettingsPage extends ConsumerWidget {
               child: const Column(
                 children: [
                   RadioListTile<InferenceMode>(
+                    title: Text('智能自动路由（M3 推荐）'),
+                    subtitle: Text('L1 隐私强锁端侧 + L2 复杂度自动分流，并启用离线混合 RAG'),
+                    value: InferenceMode.auto,
+                  ),
+                  Divider(height: 1),
+                  RadioListTile<InferenceMode>(
                     title: Text('优先云端（M1）'),
-                    subtitle: Text('通过 FastAPI SSE 调用云端大模型与实时工具'),
+                    subtitle: Text('通过 FastAPI SSE 调用云端大模型与实时工具（支持断网续传）'),
                     value: InferenceMode.cloudFirst,
                   ),
                   Divider(height: 1),
@@ -41,13 +47,6 @@ class SettingsPage extends ConsumerWidget {
                     title: Text('仅本地隐私模式（M2）'),
                     subtitle: Text('全程在手机离线运行 GGUF 模型，数据绝不出端'),
                     value: InferenceMode.localOnly,
-                  ),
-                  Divider(height: 1),
-                  ListTile(
-                    enabled: false,
-                    leading: Icon(Icons.auto_awesome_outlined),
-                    title: Text('智能自动路由（M3 即将上线）'),
-                    subtitle: Text('简单/隐私走本地，复杂规划自动切云端'),
                   ),
                 ],
               ),

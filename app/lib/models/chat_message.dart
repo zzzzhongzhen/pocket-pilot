@@ -43,6 +43,8 @@ class ChatMessage {
     this.errorMessage,
     this.noteDraft,
     this.needsModelDownload = false,
+    this.routeReason,
+    this.recalledMemories = const [],
   });
 
   final String id;
@@ -63,6 +65,12 @@ class ChatMessage {
   /// ADR-1A：未下载离线模型时触发对话流内下载引导卡片。
   final bool needsModelDownload;
 
+  /// M3：端云路由决策理由（透明展示在气泡底部徽章）。
+  final String? routeReason;
+
+  /// M3：本次对话前本地离线 RAG 召回的相关记忆摘要。
+  final List<String> recalledMemories;
+
   ChatMessage copyWith({
     String? text,
     List<ToolCallRecord>? toolCalls,
@@ -73,6 +81,8 @@ class ChatMessage {
     String? errorMessage,
     NoteDraft? noteDraft,
     bool? needsModelDownload,
+    String? routeReason,
+    List<String>? recalledMemories,
   }) {
     return ChatMessage(
       id: id,
@@ -86,6 +96,8 @@ class ChatMessage {
       errorMessage: errorMessage ?? this.errorMessage,
       noteDraft: noteDraft ?? this.noteDraft,
       needsModelDownload: needsModelDownload ?? this.needsModelDownload,
+      routeReason: routeReason ?? this.routeReason,
+      recalledMemories: recalledMemories ?? this.recalledMemories,
     );
   }
 }

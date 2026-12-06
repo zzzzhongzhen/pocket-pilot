@@ -5,8 +5,13 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pocket_pilot/main.dart';
 import 'package:pocket_pilot/models/chat_event.dart';
+import 'package:pocket_pilot/pages/notes_page.dart';
 import 'package:pocket_pilot/providers/chat_provider.dart';
+import 'package:pocket_pilot/providers/memory_provider.dart';
+import 'package:pocket_pilot/providers/notes_provider.dart';
 import 'package:pocket_pilot/services/chat_engine.dart';
+import 'package:pocket_pilot/storage/local_memory_store.dart';
+import 'package:pocket_pilot/storage/local_notes_store.dart';
 
 class _FakeChatEngine implements ChatEngine {
   @override
@@ -14,6 +19,7 @@ class _FakeChatEngine implements ChatEngine {
     required String userId,
     required String threadId,
     required String message,
+    List<String> memoryContext = const [],
   }) {
     final controller = StreamController<SseEvent>();
     Future<void>.microtask(() async {
@@ -85,5 +91,52 @@ void main() {
     expect(find.text('已调用 get_weather'), findsOneWidget);
     expect(find.text('深圳今天24°C。'), findsOneWidget);
     expect(find.text('云端协同 · 1.2s'), findsOneWidget);
+  });
+
+  testWidgets('P0-3 regression: NotesPage dialogs open, save and close without controller crash', (
+    WidgetTester tester,
+  ) async {
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          notesRepositoryProvider.overrideWithValue(InMemoryNotesStore()),
+          memoryRepositoryProvider.overrideWithValue(InMemoryMemoryStore()),
+        ],
+        child: const MaterialApp(home: NotesPage()),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 新增私人备忘弹窗并等待退场动画彻底结束
+    await tester.tap(find.text('记一条'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.widgetWithText(TextField, '例如：社保卡在书房第二个抽屉'),
+      '护照放在保险箱',
+    );
+    await tester.tap(find.text('仅存本地'));
+    await tester.pumpAndSettle();
+    expect(find.text('护照放在保险箱'), findsOneWidget);
+
+    // 切换到长期记忆 Tab，新增并编辑记忆
+    await tester.tap(find.text('长期记忆'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('加记忆'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.widgetWithText(TextField, '例如：不吃海鲜 / 周二四晚上固定健身'),
+      '不吃香菜',
+    );
+    await tester.tap(find.text('保存记忆'));
+    await tester.pumpAndSettle();
+    expect(find.text('不吃香菜'), findsOneWidget);
+
+    // 点击编辑记忆弹窗并保存，确保退场动画不抛 controller disposed 异常
+    await tester.tap(find.text('不吃香菜'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).last, '不吃香菜和海鲜');
+    await tester.tap(find.text('更新'));
+    await tester.pumpAndSettle();
+    expect(find.text('不吃香菜和海鲜'), findsOneWidget);
   });
 }

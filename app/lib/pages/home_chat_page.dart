@@ -76,7 +76,11 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage> {
           children: [
             const Text('PocketPilot'),
             Text(
-              mode == InferenceMode.localOnly ? '仅本地隐私模式' : '云端协同模式',
+              switch (mode) {
+                InferenceMode.auto => '智能端云协同模式',
+                InferenceMode.localOnly => '仅本地隐私模式',
+                InferenceMode.cloudFirst => '云端协同模式',
+              },
               style: theme.textTheme.labelSmall?.copyWith(
                 color: theme.colorScheme.onSurfaceVariant,
               ),
@@ -338,7 +342,11 @@ class _MessageBubble extends StatelessWidget {
                   ],
                 ),
               ),
-            if (!isUser && (message.source != null || message.isStopped))
+            if (!isUser &&
+                (message.source != null ||
+                    message.isStopped ||
+                    message.routeReason != null ||
+                    message.recalledMemories.isNotEmpty))
               Padding(
                 padding: const EdgeInsets.only(top: 6),
                 child: Text(
@@ -356,15 +364,23 @@ class _MessageBubble extends StatelessWidget {
   }
 
   String _buildFooterText(ChatMessage msg) {
+    final parts = <String>[];
     if (msg.isStopped) {
-      return '已手动停止';
+      parts.add('已手动停止');
+    } else if (msg.source != null) {
+      parts.add(msg.source == 'local' ? '本地离线' : '云端协同');
     }
-    final sourceLabel = msg.source == 'local' ? '本地离线' : '云端协同';
     if (msg.latencyMs != null && msg.latencyMs! > 0) {
       final sec = (msg.latencyMs! / 1000).toStringAsFixed(1);
-      return '$sourceLabel · ${sec}s';
+      parts.add('${sec}s');
     }
-    return sourceLabel;
+    if (msg.recalledMemories.isNotEmpty) {
+      parts.add('引用 ${msg.recalledMemories.length} 条本地记忆');
+    }
+    if (msg.routeReason != null && msg.routeReason!.isNotEmpty) {
+      parts.add(msg.routeReason!);
+    }
+    return parts.join(' · ');
   }
 }
 

@@ -8,22 +8,41 @@ import '../models/chat_message.dart';
 import '../models/local_model_info.dart';
 import '../models/private_note.dart';
 import '../services/chat_engine.dart';
+import '../services/hybrid_router.dart';
+import '../services/hybrid_router_engine.dart';
 import '../services/local_llm_chat_engine.dart';
 import '../services/sse_chat_client.dart';
+import 'memory_provider.dart';
 import 'notes_provider.dart';
 import 'settings_provider.dart';
 
-/// 推理引擎依赖注入点：按设置页开关动态切换云端 SSE 或端侧本地引擎（M1 依赖倒置红利）。
+/// 推理引擎依赖注入点：按设置页开关动态切换云端 SSE、端侧本地或 M3 智能端云路由器。
 final chatEngineProvider = Provider<ChatEngine>((ref) {
   final mode = ref.watch(settingsProvider.select((s) => s.inferenceMode));
+  final bridge = ref.watch(localLlmBridgeProvider);
+  final localEngine = LocalLlmChatEngine(
+    bridge: bridge,
+    activeModelResolver: () => ref.read(settingsProvider).activeModel,
+  );
+  final cloudEngine = SseChatClient();
+
   if (mode == InferenceMode.localOnly) {
-    final bridge = ref.watch(localLlmBridgeProvider);
-    return LocalLlmChatEngine(
-      bridge: bridge,
-      activeModelResolver: () => ref.read(settingsProvider).activeModel,
+    return localEngine;
+  }
+  if (mode == InferenceMode.auto) {
+    return HybridRouterEngine(
+      router: const HybridRouter(),
+      ragService: ref.watch(offlineRagServiceProvider),
+      cloudEngine: cloudEngine,
+      localEngine: localEngine,
+      notesRepository: ref.watch(notesRepositoryProvider),
+      memoryRepository: ref.watch(memoryRepositoryProvider),
+      localModelReadyResolver: () =>
+          ref.read(settingsProvider).activeModel?.status ==
+          ModelDownloadStatus.ready,
     );
   }
-  return SseChatClient();
+  return cloudEngine;
 });
 
 enum ChatConnectionState {
@@ -78,6 +97,7 @@ class ChatNotifier extends Notifier<ChatState> {
   StreamSubscription<SseEvent>? _subscription;
   ChatStreamHandle? _activeHandle;
   int _msgSeq = 0;
+  bool _isSending = false;
 
   @override
   ChatState build() {
@@ -104,70 +124,105 @@ class ChatNotifier extends Notifier<ChatState> {
     await handle?.cancel();
   }
 
-  /// 发送一条用户消息并启动流式接收。
+  /// 发送一条用户消息并启动流式接收（同步 _isSending 守卫防快速双击并发穿透）。
   Future<void> sendMessage(String rawText) async {
     final text = rawText.trim();
-    if (text.isEmpty || state.isBusy) {
+    if (text.isEmpty || state.isBusy || _isSending) {
       return;
     }
+    _isSending = true;
 
-    await _cleanupStream();
+    try {
+      await _cleanupStream();
 
-    final userMessage = ChatMessage(
-      id: _nextMessageId('user'),
-      role: ChatRole.user,
-      text: text,
-    );
-    final assistantId = _nextMessageId('assistant');
-    final assistantPlaceholder = ChatMessage(
-      id: assistantId,
-      role: ChatRole.assistant,
-      text: '',
-      isStreaming: true,
-    );
+      final userMessage = ChatMessage(
+        id: _nextMessageId('user'),
+        role: ChatRole.user,
+        text: text,
+      );
+      final assistantId = _nextMessageId('assistant');
+      final assistantPlaceholder = ChatMessage(
+        id: assistantId,
+        role: ChatRole.assistant,
+        text: '',
+        isStreaming: true,
+      );
 
-    state = state.copyWith(
-      messages: [...state.messages, userMessage, assistantPlaceholder],
-      connectionState: ChatConnectionState.thinking,
-      clearError: true,
-      clearRetry: true,
-    );
+      state = state.copyWith(
+        messages: [...state.messages, userMessage, assistantPlaceholder],
+        connectionState: ChatConnectionState.thinking,
+        clearError: true,
+        clearRetry: true,
+      );
 
-    final engine = ref.read(chatEngineProvider);
-    final handle = engine.sendMessage(
-      userId: AppConfig.defaultUserId,
-      threadId: state.threadId,
-      message: text,
-    );
-    _activeHandle = handle;
+      final engine = ref.read(chatEngineProvider);
+      final handle = engine.sendMessage(
+        userId: AppConfig.defaultUserId,
+        threadId: state.threadId,
+        message: text,
+      );
+      _activeHandle = handle;
 
-    _subscription = handle.stream.listen(
-      (event) => _handleEvent(assistantId, event, originalPrompt: text),
-      onError: (Object error, StackTrace stackTrace) {
-        _handleTransportFailure(
+      // M3：与路由隐私判定同源，若本次命中隐私红线则强制标记 isPrivate=true，杜绝隐私逃逸
+      final forcePrivate = handle.routeDecision?.privacyLocked ?? false;
+      unawaited(
+        ref.read(memoryProvider.notifier).extractAndSaveFromMessage(
+          text,
+          forcePrivate: forcePrivate,
+        ),
+      );
+
+      if (handle.routeDecision != null) {
+        _updateMessage(
           assistantId,
-          errorMessage: '连接中断：$error',
-          originalPrompt: text,
+          (msg) => msg.copyWith(routeReason: handle.routeDecision!.reason),
         );
-      },
-      onDone: () {
-        // 如果未收到 done/error 帧就意外断流，保留已收到的半截文字并提示可重试
-        if (state.isBusy) {
-          _updateMessage(
+      }
+
+      final recalledFuture = handle.recalledMemoriesFuture;
+      if (recalledFuture != null) {
+        unawaited(
+          recalledFuture.then((recalled) {
+            if (recalled.isNotEmpty) {
+              _updateMessage(
+                assistantId,
+                (msg) => msg.copyWith(recalledMemories: recalled),
+              );
+            }
+          }),
+        );
+      }
+
+      _subscription = handle.stream.listen(
+        (event) => _handleEvent(assistantId, event, originalPrompt: text),
+        onError: (Object error, StackTrace stackTrace) {
+          _handleTransportFailure(
             assistantId,
-            (msg) => msg.copyWith(isStreaming: false),
+            errorMessage: '连接中断：$error',
+            originalPrompt: text,
           );
-          state = state.copyWith(
-            connectionState: ChatConnectionState.disconnected,
-            errorMessage: '网络连接已断开，已保留已收到的内容。',
-            retryMessage: text,
-          );
-        }
-        _subscription = null;
-        _activeHandle = null;
-      },
-      cancelOnError: true,
-    );
+        },
+        onDone: () {
+          // 如果未收到 done/error 帧就意外断流，保留已收到的半截文字并提示可重试
+          if (state.isBusy) {
+            _updateMessage(
+              assistantId,
+              (msg) => msg.copyWith(isStreaming: false),
+            );
+            state = state.copyWith(
+              connectionState: ChatConnectionState.disconnected,
+              errorMessage: '网络连接已断开，已保留已收到的内容。',
+              retryMessage: text,
+            );
+          }
+          _subscription = null;
+          _activeHandle = null;
+        },
+        cancelOnError: true,
+      );
+    } finally {
+      _isSending = false;
+    }
   }
 
   /// 中途主动停止生成：立即断开底层流并标记当前气泡为已停止。
@@ -279,8 +334,7 @@ class ChatNotifier extends Notifier<ChatState> {
             clearError: true,
             clearRetry: true,
           );
-          _subscription = null;
-          _activeHandle = null;
+          unawaited(_cleanupStream());
           return;
         }
         _handleTransportFailure(
@@ -339,8 +393,7 @@ class ChatNotifier extends Notifier<ChatState> {
       errorMessage: errorMessage,
       retryMessage: originalPrompt,
     );
-    _subscription = null;
-    _activeHandle = null;
+    unawaited(_cleanupStream());
   }
 
   void _updateMessage(

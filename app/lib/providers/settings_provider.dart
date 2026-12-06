@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -61,7 +59,7 @@ class SettingsNotifier extends Notifier<SettingsState> {
       for (final spec in LocalModelCatalog.all)
         spec.id: LocalModelRecord(spec: spec),
     };
-    unawaited(_hydrate());
+    Future<void>.microtask(_hydrate);
     return SettingsState(models: initialModels);
   }
 
@@ -125,7 +123,6 @@ class SettingsNotifier extends Notifier<SettingsState> {
   }
 
   Future<void> setInferenceMode(InferenceMode mode) async {
-    if (mode == InferenceMode.auto) return; // M3 启用
     state = state.copyWith(inferenceMode: mode);
     try {
       final prefs = await SharedPreferences.getInstance();

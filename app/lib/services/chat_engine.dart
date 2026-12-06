@@ -1,27 +1,36 @@
 import '../models/chat_event.dart';
+import 'hybrid_router.dart';
 
-/// 一次流式对话的句柄：对外暴露事件流与立即取消回调。
+/// 一次流式对话的句柄：对外暴露事件流、立即取消回调及路由/RAG 透明元信息。
 class ChatStreamHandle {
   const ChatStreamHandle({
     required this.stream,
     required this.cancel,
+    this.routeDecision,
+    this.recalledMemoriesFuture,
   });
 
   final Stream<SseEvent> stream;
 
   /// 立即终止本次推理/网络流（点击【停止】或页面销毁时调用）。
   final Future<void> Function() cancel;
+
+  /// M3：本次对话的端云路由决策结果（用于气泡底部展示透明来源徽章与原因）。
+  final RouteDecision? routeDecision;
+
+  /// M3：本次对话前本地离线 RAG 异步召回的相关记忆/备忘摘要。
+  final Future<List<String>>? recalledMemoriesFuture;
 }
 
 /// 跨端统一推理引擎抽象（≈ Swift protocol）。
-/// - M1: [SseChatClient]（云端 FastAPI SSE）
-/// - M2: LocalLlmChatEngine（端侧 llama.cpp / Apple Foundation Models EventChannel）
-/// - M3: HybridRouterEngine（端云路由器，内部代理上述两者）
-/// Riverpod 状态机与 UI 层只依赖本接口，后续扩展端侧与路由无需改 UI。
+/// - M1: [SseChatClient]（云端 FastAPI SSE + M3 Last-Event-ID 弱网续传）
+/// - M2: [LocalLlmChatEngine]（端侧 llama.cpp 原生桥接）
+/// - M3: [HybridRouterEngine]（两级混合路由 + 本地离线 RAG 注入）
 abstract interface class ChatEngine {
   ChatStreamHandle sendMessage({
     required String userId,
     required String threadId,
     required String message,
+    List<String> memoryContext = const [],
   });
 }

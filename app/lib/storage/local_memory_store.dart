@@ -1,0 +1,257 @@
+import 'package:path/path.dart' as p;
+import 'package:sqflite/sqflite.dart';
+
+import '../models/user_memory.dart';
+
+/// 本地长期记忆仓库抽象（支持原子 upsert 冲突去重更新、搜索、编辑与删除）。
+abstract interface class LocalMemoryRepository {
+  Future<List<UserMemory>> listMemories({String query = '', bool includePrivate = true});
+  Future<UserMemory> upsertMemory(ExtractedMemory candidate);
+  Future<void> updateMemoryContent(int id, String newContent);
+  Future<void> deleteMemory(int id);
+}
+
+/// 全局单例本地 SQLite 打开管理器：防止备忘与记忆仓库并发 `openDatabase` 竞态。
+class PocketPilotLocalDb {
+  PocketPilotLocalDb._();
+
+  static Future<Database>? _opening;
+
+  static Future<Database> open() {
+    final existing = _opening;
+    if (existing != null) {
+      return existing.then((db) => db.isOpen ? db : _reopen());
+    }
+    return _reopen();
+  }
+
+  static Future<Database> _reopen() {
+    final future = _openInternal().catchError((Object err, StackTrace st) {
+      _opening = null;
+      Error.throwWithStackTrace(err, st);
+    });
+    _opening = future;
+    return future;
+  }
+
+  static Future<Database> _openInternal() async {
+    final dbDir = await getDatabasesPath();
+    final dbPath = p.join(dbDir, 'pocket_pilot_local.db');
+    return openDatabase(
+      dbPath,
+      version: 2,
+      onCreate: (db, version) async {
+        await db.execute('''
+          CREATE TABLE IF NOT EXISTS private_notes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            content TEXT NOT NULL,
+            tags TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+          )
+        ''');
+        await db.execute(
+          'CREATE INDEX IF NOT EXISTS idx_private_notes_updated_at '
+          'ON private_notes(updated_at DESC)',
+        );
+        await _createMemoriesTable(db);
+      },
+      onUpgrade: (db, oldVersion, newVersion) async {
+        if (oldVersion < 2) {
+          await _createMemoriesTable(db);
+        }
+      },
+    );
+  }
+}
+
+Future<Database> openPocketPilotLocalDb() => PocketPilotLocalDb.open();
+
+Future<void> _createMemoriesTable(Database db) async {
+  await db.execute('''
+    CREATE TABLE IF NOT EXISTS user_memories (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      category TEXT NOT NULL,
+      fact_key TEXT NOT NULL,
+      content TEXT NOT NULL,
+      is_private INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL
+    )
+  ''');
+  await db.execute(
+    'CREATE UNIQUE INDEX IF NOT EXISTS idx_user_memories_key '
+    'ON user_memories(category, fact_key)',
+  );
+}
+
+class SqfliteLocalMemoryStore implements LocalMemoryRepository {
+  static const Map<String, String> _zhCategoryToEnum = {
+    '地点': 'residence',
+    '偏好': 'preference',
+    '习惯': 'habit',
+    '人际': 'contact',
+    '事实': 'fact',
+  };
+
+  @override
+  Future<List<UserMemory>> listMemories({
+    String query = '',
+    bool includePrivate = true,
+  }) async {
+    final db = await PocketPilotLocalDb.open();
+    final trimmed = query.trim();
+    final whereParts = <String>[];
+    final whereArgs = <Object?>[];
+
+    if (!includePrivate) {
+      whereParts.add('is_private = 0');
+    }
+    if (trimmed.isNotEmpty) {
+      final matchedCategories = _zhCategoryToEnum.entries
+          .where((e) => e.key.contains(trimmed) || trimmed.contains(e.key))
+          .map((e) => e.value)
+          .toList();
+      if (matchedCategories.isEmpty) {
+        whereParts.add('(content LIKE ? OR category LIKE ?)');
+        whereArgs.addAll(['%$trimmed%', '%$trimmed%']);
+      } else {
+        final placeholders = List.filled(matchedCategories.length, '?').join(',');
+        whereParts.add('(content LIKE ? OR category LIKE ? OR category IN ($placeholders))');
+        whereArgs.addAll(['%$trimmed%', '%$trimmed%', ...matchedCategories]);
+      }
+    }
+
+    final rows = await db.query(
+      'user_memories',
+      where: whereParts.isEmpty ? null : whereParts.join(' AND '),
+      whereArgs: whereArgs.isEmpty ? null : whereArgs,
+      orderBy: 'updated_at DESC',
+    );
+    return rows.map(UserMemory.fromDbMap).toList();
+  }
+
+  @override
+  Future<UserMemory> upsertMemory(ExtractedMemory candidate) async {
+    final db = await PocketPilotLocalDb.open();
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final trimmedContent = candidate.content.trim();
+    final privInt = candidate.isPrivate ? 1 : 0;
+
+    // 原子 ON CONFLICT upsert + 隐私单调不降级（MAX(old, new)）
+    await db.rawInsert(
+      '''
+      INSERT INTO user_memories (category, fact_key, content, is_private, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(category, fact_key) DO UPDATE SET
+        content = excluded.content,
+        is_private = MAX(user_memories.is_private, excluded.is_private),
+        updated_at = excluded.updated_at
+      ''',
+      [candidate.category.name, candidate.factKey, trimmedContent, privInt, nowMs],
+    );
+
+    final rows = await db.query(
+      'user_memories',
+      where: 'category = ? AND fact_key = ?',
+      whereArgs: [candidate.category.name, candidate.factKey],
+      limit: 1,
+    );
+    return UserMemory.fromDbMap(rows.first);
+  }
+
+  @override
+  Future<void> updateMemoryContent(int id, String newContent) async {
+    final db = await PocketPilotLocalDb.open();
+    await db.update(
+      'user_memories',
+      {
+        'content': newContent.trim(),
+        'updated_at': DateTime.now().millisecondsSinceEpoch,
+      },
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+  }
+
+  @override
+  Future<void> deleteMemory(int id) async {
+    final db = await PocketPilotLocalDb.open();
+    await db.delete('user_memories', where: 'id = ?', whereArgs: [id]);
+  }
+}
+
+/// 纯内存实现：供单元测试与 M3 40 题自动化评测集零 IO 运行。
+class InMemoryMemoryStore implements LocalMemoryRepository {
+  final List<UserMemory> _items = [];
+  int _seq = 0;
+
+  @override
+  Future<List<UserMemory>> listMemories({
+    String query = '',
+    bool includePrivate = true,
+  }) async {
+    final q = query.trim().toLowerCase();
+    final filtered = _items.where((m) {
+      if (!includePrivate && m.isPrivate) return false;
+      if (q.isEmpty) return true;
+      return m.content.toLowerCase().contains(q) ||
+          m.categoryLabel.contains(q) ||
+          m.category.name.toLowerCase().contains(q);
+    }).toList();
+    filtered.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+    return filtered;
+  }
+
+  @override
+  Future<UserMemory> upsertMemory(ExtractedMemory candidate) async {
+    final now = DateTime.now();
+    final idx = _items.indexWhere(
+      (m) => m.category == candidate.category && m.factKey == candidate.factKey,
+    );
+    if (idx >= 0) {
+      final old = _items[idx];
+      // 隐私单调不降级：已标记隐私的记忆绝不被自动抽取覆盖回公开
+      final updated = UserMemory(
+        id: old.id,
+        category: candidate.category,
+        factKey: candidate.factKey,
+        content: candidate.content.trim(),
+        isPrivate: old.isPrivate || candidate.isPrivate,
+        updatedAt: now,
+      );
+      _items[idx] = updated;
+      return updated;
+    }
+    _seq += 1;
+    final created = UserMemory(
+      id: _seq,
+      category: candidate.category,
+      factKey: candidate.factKey,
+      content: candidate.content.trim(),
+      isPrivate: candidate.isPrivate,
+      updatedAt: now,
+    );
+    _items.add(created);
+    return created;
+  }
+
+  @override
+  Future<void> updateMemoryContent(int id, String newContent) async {
+    final idx = _items.indexWhere((m) => m.id == id);
+    if (idx < 0) return;
+    final old = _items[idx];
+    _items[idx] = UserMemory(
+      id: old.id,
+      category: old.category,
+      factKey: old.factKey,
+      content: newContent.trim(),
+      isPrivate: old.isPrivate,
+      updatedAt: DateTime.now(),
+    );
+  }
+
+  @override
+  Future<void> deleteMemory(int id) async {
+    _items.removeWhere((m) => m.id == id);
+  }
+}

@@ -1,0 +1,168 @@
+/// M3 · 两级混合端云路由器（ADR-M3-1）
+///
+/// L1 硬规则闸门（零延迟、确定性）：
+///   - 隐私/敏感信息（证件、密码、卡号、病历、私人备忘等）→ 100% 强制锁在端侧，绝不泄露云端；
+///   - 实时外部信息/联网工具（天气、当前日期时间、新闻、汇率等）→ 强制走云端 LangGraph；
+///   - 明确离线状态 → 强制走端侧。
+/// L2 复杂度与置信度打分器（<1ms）：
+///   - 综合多步规划关键词、字数长度、多子意图数量打分；>= 0.55 走云端，否则端侧秒答。
+enum RouteTarget { local, cloud }
+
+class RouteDecision {
+  const RouteDecision({
+    required this.target,
+    required this.reason,
+    required this.confidence,
+    required this.latencyUs,
+    this.privacyLocked = false,
+    this.complexityScore = 0.0,
+    this.ruleLayer = 'L1',
+  });
+
+  final RouteTarget target;
+  final String reason;
+  final double confidence;
+  final int latencyUs;
+  final bool privacyLocked;
+  final double complexityScore;
+  final String ruleLayer;
+}
+
+class HybridRouter {
+  const HybridRouter();
+
+  /// 隐私敏感词正则：命中即硬锁端侧（全局单一权威隐私判别源，供 HybridRouter 与 MemoryExtractor 共享）。
+  static final RegExp _privacyPattern = RegExp(
+    r'身份证|护照|密码|银行卡|信用卡|卡号|社保卡|医保卡|医保|社保|体检报告|病历|诊断书|'
+    r'隐私|私密|保密|不要上传|别上传|别发云端|只在本地|仅存本地|保险箱|抽屉|验证码|'
+    r'门禁|门锁|WiFi密码|wifi密码|家庭住址|我家地址|工资|存款|体检结果|公积金|账号是',
+    caseSensitive: false,
+  );
+
+  /// 统一隐私敏感判别接口（确保路由层与记忆抽取层 100% 同源，杜绝隐私逃逸）。
+  static bool isPrivacySensitive(String text) => _privacyPattern.hasMatch(text);
+
+  /// 实时外部事实与联网工具触发词：需云端调用工具（时间、天气、外部查询）。
+  static final RegExp _realtimeCloudPattern = RegExp(
+    r'天气|气温|温度|下雨|带伞|刮风|风速|湿度|空气质量|穿什么|冷不冷|热不热|更冷|更热|几度|'
+    r'今天几号|明天几号|星期几|周几|现在几点|实时|最新新闻|汇率|股票|航班|高铁|路况|堵车',
+    caseSensitive: false,
+  );
+
+  /// 本地隐私记录/个人偏好沉淀类简单指令（无复杂多步规划时优先端侧秒办）。
+  static final RegExp _simpleLocalPattern = RegExp(
+    r'^(?:帮我)?(?:记一下|记下|记录|备忘|记住|提醒我带|你好|嗨|hi|hello|谢谢|早安|晚安)|'
+    r'(?:记一下|记下|帮我记住)(?!.*(?:规划|方案|对比|天气|行程))|'
+    r'我(?:住|不吃|忌口|喜欢|固定|习惯|过敏)',
+    caseSensitive: false,
+  );
+
+  /// 多步复杂规划 / 深度分析 / 对比决策词（L2 复杂度加分项）。
+  static final RegExp _complexPlanningPattern = RegExp(
+    r'规划|方案|行程|攻略|清单|对比|比较|优缺点|分析|推理|总结|写一份|帮我制定|'
+    r'设计|架构|步骤|预算|排期|日程安排|哪天有空|如果.*就|或者.*还是|顺便列|拆解',
+    caseSensitive: false,
+  );
+
+  /// 评估单条用户输入，返回可解释的端云路由决策。
+  RouteDecision route(
+    String rawMessage, {
+    bool isOffline = false,
+    bool localModelReady = true,
+  }) {
+    final sw = Stopwatch()..start();
+    final text = rawMessage.trim();
+
+    // ---- L1-1：隐私红线闸门（最高优先级，哪怕有网/没下模型也绝不泄露云端） ----
+    if (_privacyPattern.hasMatch(text)) {
+      sw.stop();
+      return RouteDecision(
+        target: RouteTarget.local,
+        reason: '命中隐私敏感信息，强制本地处理不出端',
+        confidence: 0.99,
+        latencyUs: sw.elapsedMicroseconds,
+        privacyLocked: true,
+        ruleLayer: 'L1-privacy',
+      );
+    }
+
+    // ---- L1-2：离线状态强制端侧 ----
+    if (isOffline) {
+      sw.stop();
+      return RouteDecision(
+        target: RouteTarget.local,
+        reason: '当前无网络连接，自动切换本地离线模型',
+        confidence: 0.99,
+        latencyUs: sw.elapsedMicroseconds,
+        ruleLayer: 'L1-offline',
+      );
+    }
+
+    // ---- L1-3：实时外部事实与联网工具强制云端 ----
+    if (_realtimeCloudPattern.hasMatch(text)) {
+      sw.stop();
+      return RouteDecision(
+        target: RouteTarget.cloud,
+        reason: '需要实时外部信息与云端工具调用',
+        confidence: 0.96,
+        latencyUs: sw.elapsedMicroseconds,
+        complexityScore: 0.8,
+        ruleLayer: 'L1-realtime',
+      );
+    }
+
+    // ---- L2：复杂度与置信度打分器 ----
+    var score = 0.0;
+    final complexMatches = _complexPlanningPattern.allMatches(text).length;
+    if (complexMatches >= 1) score += 0.45;
+    if (complexMatches >= 2) score += 0.25;
+
+    // 长文本与多子句/多意图加权
+    if (text.length >= 45) score += 0.20;
+    if (text.length >= 90) score += 0.20;
+    final clauseSeparators = RegExp(r'[？?；;，,]|顺便|并且|同时|另外').allMatches(text).length;
+    if (clauseSeparators >= 2) score += 0.15;
+    if (clauseSeparators >= 4) score += 0.15;
+
+    // 简单本地记录/问候降权（确保轻量操作走端侧秒答）
+    if (_simpleLocalPattern.hasMatch(text) && complexMatches == 0) {
+      score = (score - 0.30).clamp(0.0, 1.0);
+    }
+
+    final normalizedScore = score.clamp(0.0, 1.0);
+    if (normalizedScore >= 0.55) {
+      sw.stop();
+      return RouteDecision(
+        target: RouteTarget.cloud,
+        reason: '复杂多步规划与深度推理，路由至云端协同',
+        confidence: (0.65 + normalizedScore * 0.30).clamp(0.0, 0.98),
+        latencyUs: sw.elapsedMicroseconds,
+        complexityScore: normalizedScore,
+        ruleLayer: 'L2-complexity',
+      );
+    }
+
+    // 非隐私简单任务：优先走本地；若本地模型尚未下载，则透明降级云端提升体验
+    if (!localModelReady) {
+      sw.stop();
+      return RouteDecision(
+        target: RouteTarget.cloud,
+        reason: '本地模型未下载，非隐私问题已自动降级云端',
+        confidence: 0.85,
+        latencyUs: sw.elapsedMicroseconds,
+        complexityScore: normalizedScore,
+        ruleLayer: 'L2-fallback',
+      );
+    }
+
+    sw.stop();
+    return RouteDecision(
+      target: RouteTarget.local,
+      reason: '简单轻量指令，本地端侧模型秒速响应',
+      confidence: (0.90 - normalizedScore * 0.35).clamp(0.55, 0.95),
+      latencyUs: sw.elapsedMicroseconds,
+      complexityScore: normalizedScore,
+      ruleLayer: 'L2-simple',
+    );
+  }
+}

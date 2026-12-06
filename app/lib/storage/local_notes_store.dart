@@ -1,7 +1,7 @@
-import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
 import '../models/private_note.dart';
+import 'local_memory_store.dart';
 
 /// 本地隐私备忘仓库抽象（便于测试与后续 M4 扩展 FTS5 / 本地向量检索）。
 abstract interface class LocalNotesRepository {
@@ -18,27 +18,7 @@ class SqfliteLocalNotesStore implements LocalNotesRepository {
     if (_db != null && _db!.isOpen) {
       return _db!;
     }
-    final dbDir = await getDatabasesPath();
-    final dbPath = p.join(dbDir, 'pocket_pilot_local.db');
-    _db = await openDatabase(
-      dbPath,
-      version: 1,
-      onCreate: (db, version) async {
-        await db.execute('''
-          CREATE TABLE IF NOT EXISTS private_notes (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            content TEXT NOT NULL,
-            tags TEXT NOT NULL DEFAULT '',
-            created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL
-          )
-        ''');
-        await db.execute(
-          'CREATE INDEX IF NOT EXISTS idx_private_notes_updated_at '
-          'ON private_notes(updated_at DESC)',
-        );
-      },
-    );
+    _db = await openPocketPilotLocalDb();
     return _db!;
   }
 
@@ -64,16 +44,20 @@ class SqfliteLocalNotesStore implements LocalNotesRepository {
   }) async {
     final db = await _open();
     final now = DateTime.now();
+    final normalizedTags = tags
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
     final id = await db.insert('private_notes', {
       'content': content.trim(),
-      'tags': tags.map((e) => e.trim()).where((e) => e.isNotEmpty).join(','),
+      'tags': normalizedTags.join(','),
       'created_at': now.millisecondsSinceEpoch,
       'updated_at': now.millisecondsSinceEpoch,
     });
     return PrivateNote(
       id: id,
       content: content.trim(),
-      tags: tags,
+      tags: normalizedTags,
       createdAt: now,
       updatedAt: now,
     );

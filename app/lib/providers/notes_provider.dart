@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../models/private_note.dart';
@@ -34,21 +32,26 @@ class NotesState {
 }
 
 class NotesNotifier extends Notifier<NotesState> {
+  int _loadSeq = 0;
+
   @override
   NotesState build() {
-    unawaited(loadNotes());
+    Future<void>.microtask(loadNotes);
     return const NotesState(isLoading: true);
   }
 
   Future<void> loadNotes({String? query}) async {
     final nextQuery = query ?? state.searchQuery;
+    final seq = ++_loadSeq;
     state = state.copyWith(searchQuery: nextQuery, isLoading: true);
     try {
       final list = await ref
           .read(notesRepositoryProvider)
           .listNotes(query: nextQuery);
+      if (seq != _loadSeq) return; // 丢弃过期慢查询结果
       state = state.copyWith(notes: list, isLoading: false);
     } catch (_) {
+      if (seq != _loadSeq) return;
       state = state.copyWith(isLoading: false);
     }
   }
