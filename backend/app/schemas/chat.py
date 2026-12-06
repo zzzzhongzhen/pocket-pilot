@@ -7,14 +7,32 @@ M1 · 协议层：请求体 + 结构化 SSE 事件模型
    并预留 run_id 和 event_id，方便以后无缝升级「断网后按 Last-Event-ID 断点续传」。
 """
 from typing import Any, Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 import json
 
 class ChatRequest(BaseModel):
     """App 发起对话时的 HTTP POST 请求体"""
     user_id: str
-    thread_id: str 
-    message: str = Field(...,min_length=1)
+    thread_id: str
+    message: str = Field(..., min_length=1)
+    memory_context: list[str] = Field(
+        default_factory=list,
+        max_length=10,
+        description="非敏感长期偏好摘要（仅允许传非隐私记忆，严禁传本地私密备忘）",
+    )
+
+    @field_validator("memory_context")
+    @classmethod
+    def _validate_memory_items(cls, items: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for item in items:
+            text = item.strip()
+            if not text:
+                continue
+            if len(text) > 200:
+                raise ValueError("单条 memory_context 长度不能超过 200 字符")
+            cleaned.append(text)
+        return cleaned
 
 # 允许推送给 Flutter 的 6 种结构化 SSE 事件类型
 SseEventType = Literal[

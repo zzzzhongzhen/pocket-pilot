@@ -12,6 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from app.api.chat import router as chat_router
+from app.api.run_store import run_event_store
 
 
 load_dotenv()
@@ -19,7 +20,7 @@ load_dotenv()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """初始化并在应用关闭时释放 SQLite Checkpointer。"""
+    """初始化并在应用关闭时释放 SQLite Checkpointer 与在途 SSE 生成任务。"""
     data_dir = Path(__file__).resolve().parents[1] / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
     database_path = data_dir / "checkpoints.db"
@@ -27,7 +28,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     async with AsyncSqliteSaver.from_conn_string(str(database_path)) as checkpointer:
         await checkpointer.setup()
         app.state.checkpointer = checkpointer
-        yield
+        try:
+            yield
+        finally:
+            await run_event_store.cancel_all()
 
 
 app = FastAPI(

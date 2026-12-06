@@ -33,13 +33,23 @@ def get_llm() -> ChatOpenAI:
 
 def build_agent_graph(
     checkpointer: BaseCheckpointSaver[Any] | None = None,
+    memory_context: list[str] | None = None,
 ) -> CompiledStateGraph:
-    """构建带工具回环和持久化检查点的 M1 Agent 图。"""
+    """构建带工具回环和持久化检查点的 M1/M3 Agent 图。"""
     llm_with_tools = get_llm().bind_tools(BASIC_TOOLS)
+    cleaned_memories = [m.strip() for m in (memory_context or []) if m.strip()][:5]
+    effective_system_prompt = SYSTEM_PROMPT
+    if cleaned_memories:
+        memory_block = "\n".join(f"- {m}" for m in cleaned_memories)
+        effective_system_prompt = (
+            f"{SYSTEM_PROMPT}\n\n[用户非敏感长期偏好参考（仅作个性化建议参考，勿写入持久化历史）]\n"
+            f"{memory_block}\n"
+        )
 
     async def chat_node(state: MessagesState) -> dict[str, list[Any]]:
-        # SystemMessage 只在推理时临时拼在最前，不写入 Checkpointer，避免历史里重复堆积
-        messages = [SystemMessage(content=SYSTEM_PROMPT), *state["messages"]]
+        # SystemMessage（含临时注入的 memory_context）只在推理时拼在最前，
+        # 不写入 Checkpointer，确保删改记忆后不会在历史中残留旧偏好。
+        messages = [SystemMessage(content=effective_system_prompt), *state["messages"]]
         response = await llm_with_tools.ainvoke(messages)
         return {"messages": [response]}
 
