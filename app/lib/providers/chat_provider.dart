@@ -5,11 +5,26 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../config/app_config.dart';
 import '../models/chat_event.dart';
 import '../models/chat_message.dart';
+import '../models/local_model_info.dart';
+import '../models/private_note.dart';
 import '../services/chat_engine.dart';
+import '../services/local_llm_chat_engine.dart';
 import '../services/sse_chat_client.dart';
+import 'notes_provider.dart';
+import 'settings_provider.dart';
 
-/// 推理引擎依赖注入点：M1 默认注入云端 SSE，M2/M3 与单测可零侵入覆写。
-final chatEngineProvider = Provider<ChatEngine>((ref) => SseChatClient());
+/// 推理引擎依赖注入点：按设置页开关动态切换云端 SSE 或端侧本地引擎（M1 依赖倒置红利）。
+final chatEngineProvider = Provider<ChatEngine>((ref) {
+  final mode = ref.watch(settingsProvider.select((s) => s.inferenceMode));
+  if (mode == InferenceMode.localOnly) {
+    final bridge = ref.watch(localLlmBridgeProvider);
+    return LocalLlmChatEngine(
+      bridge: bridge,
+      activeModelResolver: () => ref.read(settingsProvider).activeModel,
+    );
+  }
+  return SseChatClient();
+});
 
 enum ChatConnectionState {
   idle,
@@ -249,7 +264,25 @@ class ChatNotifier extends Notifier<ChatState> {
           state = state.copyWith(connectionState: ChatConnectionState.streaming);
         }
 
-      case ErrorEvent(:final message):
+      case ErrorEvent(:final code, :final message):
+        if (code == 'MODEL_NOT_DOWNLOADED') {
+          _updateMessage(
+            assistantId,
+            (msg) => msg.copyWith(
+              text: message,
+              isStreaming: false,
+              needsModelDownload: true,
+            ),
+          );
+          state = state.copyWith(
+            connectionState: ChatConnectionState.idle,
+            clearError: true,
+            clearRetry: true,
+          );
+          _subscription = null;
+          _activeHandle = null;
+          return;
+        }
         _handleTransportFailure(
           assistantId,
           errorMessage: message,
@@ -257,20 +290,36 @@ class ChatNotifier extends Notifier<ChatState> {
         );
 
       case DoneEvent(:final source, :final latencyMs):
-        _updateMessage(
-          assistantId,
-          (msg) => msg.copyWith(
+        _updateMessage(assistantId, (msg) {
+          final draft = NoteDraft.tryExtractFromText(msg.text);
+          return msg.copyWith(
             source: source,
             latencyMs: latencyMs,
             isStreaming: false,
-          ),
-        );
+            noteDraft: draft,
+          );
+        });
         state = state.copyWith(
           connectionState: ChatConnectionState.idle,
           clearError: true,
           clearRetry: true,
         );
     }
+  }
+
+  /// ADR-2A：用户点击对话流里的「存入私人备忘」确认卡片后写入本地 SQLite。
+  Future<void> confirmSaveNoteDraft(String messageId) async {
+    final target = state.messages.where((m) => m.id == messageId).firstOrNull;
+    final draft = target?.noteDraft;
+    if (draft == null || draft.isSaved) return;
+    await ref.read(notesProvider.notifier).addNote(
+      content: draft.content,
+      tags: draft.tags,
+    );
+    _updateMessage(
+      messageId,
+      (msg) => msg.copyWith(noteDraft: draft.copyWith(isSaved: true)),
+    );
   }
 
   void _handleTransportFailure(

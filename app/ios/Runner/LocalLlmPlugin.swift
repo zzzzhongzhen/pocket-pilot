@@ -1,0 +1,459 @@
+import Flutter
+import Foundation
+import UIKit
+
+#if canImport(llama)
+import llama
+#endif
+
+/// M2 · iOS 端侧推理原生插件（对齐 `docs/milestones/M2-端侧离线通车/API.md`）
+///
+/// 关键架构边界：
+/// 1. 通过 Flutter 3.50+ `engineBridge.pluginRegistry` 注册，不依赖旧版 `rootViewController`。
+/// 2. 推理全部运行在独立串行后台队列 `inferenceQueue`，严禁阻塞主 UI 线程。
+/// 3. 所有 `eventSink` 回调必须切回 `DispatchQueue.main.async`，防止 Flutter 引擎线程断言崩溃。
+/// 4. 监听 `UIApplication.didReceiveMemoryWarningNotification`，第一时间卸载模型防 Jetsam 强杀。
+final class LocalLlmPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
+  private static let methodChannelName = "com.pocketpilot/local_llm"
+  private static let eventChannelName = "com.pocketpilot/local_llm_stream"
+
+  private let inferenceQueue = DispatchQueue(
+    label: "com.pocketpilot.local_llm.inference",
+    qos: .userInitiated
+  )
+  private let stateLock = NSLock()
+
+  private var eventSink: FlutterEventSink?
+  private var loadedModelPath: String?
+  private var activeRunId: String?
+  private var cancelledRunIds = Set<String>()
+  private var backend: LlamaRuntimeBackend?
+
+  static func register(with registrar: FlutterPluginRegistrar) {
+    let instance = LocalLlmPlugin()
+
+    let methodChannel = FlutterMethodChannel(
+      name: methodChannelName,
+      binaryMessenger: registrar.messenger()
+    )
+    registrar.addMethodCallDelegate(instance, channel: methodChannel)
+
+    let eventChannel = FlutterEventChannel(
+      name: eventChannelName,
+      binaryMessenger: registrar.messenger()
+    )
+    eventChannel.setStreamHandler(instance)
+  }
+
+  override init() {
+    super.init()
+    NotificationCenter.default.addObserver(
+      self,
+      selector: #selector(handleMemoryWarning),
+      name: UIApplication.didReceiveMemoryWarningNotification,
+      object: nil
+    )
+  }
+
+  deinit {
+    NotificationCenter.default.removeObserver(self)
+    unloadModelSync()
+  }
+
+  // MARK: - FlutterStreamHandler
+
+  func onListen(
+    withArguments arguments: Any?,
+    eventSink events: @escaping FlutterEventSink
+  ) -> FlutterError? {
+    stateLock.lock()
+    self.eventSink = events
+    stateLock.unlock()
+    return nil
+  }
+
+  func onCancel(withArguments arguments: Any?) -> FlutterError? {
+    stateLock.lock()
+    self.eventSink = nil
+    stateLock.unlock()
+    return nil
+  }
+
+  // MARK: - FlutterPlugin MethodChannel
+
+  func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    let args = call.arguments as? [String: Any] ?? [:]
+
+    switch call.method {
+    case "loadModel":
+      guard let modelPath = args["modelPath"] as? String, !modelPath.isEmpty else {
+        result(
+          FlutterError(
+            code: "INVALID_ARGS",
+            message: "缺少 modelPath 参数",
+            details: nil
+          )
+        )
+        return
+      }
+      let nCtx = (args["nCtx"] as? Int) ?? 2048
+      let nThreads = (args["nThreads"] as? Int) ?? max(2, ProcessInfo.processInfo.activeProcessorCount - 2)
+
+      inferenceQueue.async { [weak self] in
+        guard let self else { return }
+        do {
+          try self.loadModelSync(path: modelPath, nCtx: nCtx, nThreads: nThreads)
+          let modelName = URL(fileURLWithPath: modelPath).lastPathComponent
+          DispatchQueue.main.async {
+            result(["loaded": true, "modelName": modelName])
+          }
+        } catch let err as NativeLlamaError {
+          DispatchQueue.main.async {
+            result(FlutterError(code: err.code, message: err.message, details: nil))
+          }
+        } catch {
+          DispatchQueue.main.async {
+            result(
+              FlutterError(
+                code: "LOAD_FAILED",
+                message: "加载本地模型失败：\(error.localizedDescription)",
+                details: nil
+              )
+            )
+          }
+        }
+      }
+
+    case "unloadModel":
+      inferenceQueue.async { [weak self] in
+        self?.unloadModelSync()
+        DispatchQueue.main.async {
+          result(["unloaded": true])
+        }
+      }
+
+    case "startGeneration":
+      guard
+        let runId = args["runId"] as? String, !runId.isEmpty,
+        let prompt = args["prompt"] as? String, !prompt.isEmpty
+      else {
+        result(
+          FlutterError(
+            code: "INVALID_ARGS",
+            message: "缺少 runId 或 prompt 参数",
+            details: nil
+          )
+        )
+        return
+      }
+      let maxTokens = (args["maxTokens"] as? Int) ?? 512
+      let temperature = Float((args["temperature"] as? Double) ?? 0.7)
+
+      stateLock.lock()
+      activeRunId = runId
+      cancelledRunIds.remove(runId)
+      stateLock.unlock()
+
+      // 立即返回 started=true，避免阻塞 MethodChannel；token 通过 EventChannel 异步推送
+      result(["started": true])
+
+      inferenceQueue.async { [weak self] in
+        self?.runGenerationSync(
+          runId: runId,
+          prompt: prompt,
+          maxTokens: maxTokens,
+          temperature: temperature
+        )
+      }
+
+    case "stopGeneration":
+      if let runId = args["runId"] as? String, !runId.isEmpty {
+        stateLock.lock()
+        cancelledRunIds.insert(runId)
+        stateLock.unlock()
+      }
+      result(["stopped": true])
+
+    case "getStatus":
+      stateLock.lock()
+      let status: [String: Any] = [
+        "loaded": loadedModelPath != nil,
+        "modelPath": loadedModelPath ?? NSNull(),
+        "isGenerating": activeRunId != nil,
+      ]
+      stateLock.unlock()
+      result(status)
+
+    default:
+      result(FlutterMethodNotImplemented)
+    }
+  }
+
+  // MARK: - Memory Governance (Jetsam Protection)
+
+  @objc private func handleMemoryWarning() {
+    stateLock.lock()
+    if let runId = activeRunId {
+      cancelledRunIds.insert(runId)
+    }
+    stateLock.unlock()
+
+    inferenceQueue.async { [weak self] in
+      guard let self else { return }
+      self.unloadModelSync()
+      self.emitEvent([
+        "type": "memory_warning",
+        "runId": "",
+        "message": "检测到 iOS 系统内存警告，已自动卸载本地模型释放内存以防闪退。",
+      ])
+    }
+  }
+
+  // MARK: - Inference Pipeline (Runs on inferenceQueue)
+
+  private func loadModelSync(path: String, nCtx: Int, nThreads: Int) throws {
+    guard FileManager.default.fileExists(atPath: path) else {
+      throw NativeLlamaError(code: "MODEL_NOT_FOUND", message: "未找到本地模型文件：\(path)")
+    }
+
+    // 排除 1GB+ 模型文件，避免撑爆用户 iCloud 备份
+    var fileUrl = URL(fileURLWithPath: path)
+    var resourceValues = URLResourceValues()
+    resourceValues.isExcludedFromBackup = true
+    try? fileUrl.setResourceValues(resourceValues)
+
+    stateLock.lock()
+    let alreadyLoaded = (loadedModelPath == path && backend != nil)
+    stateLock.unlock()
+    if alreadyLoaded { return }
+
+    unloadModelSync()
+
+    let runtime = try LlamaRuntimeBackend(modelPath: path, nCtx: Int32(nCtx), nThreads: Int32(nThreads))
+    stateLock.lock()
+    self.backend = runtime
+    self.loadedModelPath = path
+    stateLock.unlock()
+  }
+
+  private func unloadModelSync() {
+    stateLock.lock()
+    let oldBackend = backend
+    backend = nil
+    loadedModelPath = nil
+    stateLock.unlock()
+    oldBackend?.dispose()
+  }
+
+  private func runGenerationSync(
+    runId: String,
+    prompt: String,
+    maxTokens: Int,
+    temperature: Float
+  ) {
+    let startTime = Date()
+    emitEvent(["type": "status", "runId": runId, "stage": "generating"])
+
+    stateLock.lock()
+    let currentBackend = backend
+    stateLock.unlock()
+
+    guard let currentBackend else {
+      emitEvent([
+        "type": "error",
+        "runId": runId,
+        "code": "MODEL_NOT_LOADED",
+        "message": "本地模型尚未加载，请重试。",
+      ])
+      clearActiveRun(runId)
+      return
+    }
+
+    do {
+      let generatedTokens = try currentBackend.generate(
+        prompt: prompt,
+        maxTokens: maxTokens,
+        temperature: temperature,
+        shouldStop: { [weak self] in
+          guard let self else { return true }
+          self.stateLock.lock()
+          let cancelled = self.cancelledRunIds.contains(runId)
+          self.stateLock.unlock()
+          return cancelled
+        },
+        onToken: { [weak self] piece in
+          self?.emitEvent([
+            "type": "token",
+            "runId": runId,
+            "text": piece,
+          ])
+        }
+      )
+
+      stateLock.lock()
+      let wasCancelled = cancelledRunIds.contains(runId)
+      stateLock.unlock()
+
+      if !wasCancelled {
+        let latencyMs = Int(Date().timeIntervalSince(startTime) * 1000)
+        emitEvent([
+          "type": "done",
+          "runId": runId,
+          "latencyMs": latencyMs,
+          "completionTokens": generatedTokens,
+        ])
+      }
+    } catch let err as NativeLlamaError {
+      emitEvent([
+        "type": "error",
+        "runId": runId,
+        "code": err.code,
+        "message": err.message,
+      ])
+    } catch {
+      emitEvent([
+        "type": "error",
+        "runId": runId,
+        "code": "INTERNAL",
+        "message": "本地推理执行失败：\(error.localizedDescription)",
+      ])
+    }
+
+    clearActiveRun(runId)
+  }
+
+  private func clearActiveRun(_ runId: String) {
+    stateLock.lock()
+    if activeRunId == runId {
+      activeRunId = nil
+    }
+    cancelledRunIds.remove(runId)
+    stateLock.unlock()
+  }
+
+  /// 铁律：所有发往 Flutter EventChannel 的回调必须切回主线程。
+  private func emitEvent(_ payload: [String: Any]) {
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      self.stateLock.lock()
+      let sink = self.eventSink
+      self.stateLock.unlock()
+      sink?(payload)
+    }
+  }
+}
+
+private struct NativeLlamaError: Error {
+  let code: String
+  let message: String
+}
+
+/// 底层 llama.cpp C API 适配层：
+/// - 链接 `llama.xcframework`（通过 Swift Package Manager 添加 `https://github.com/ggml-org/llama.cpp`）后自动走真实 Metal 推理；
+/// - 未链接 XCFramework 时保持工程可编译，并给出明确接入指引。
+private final class LlamaRuntimeBackend {
+  #if canImport(llama)
+  private var model: OpaquePointer?
+  private var context: OpaquePointer?
+  #endif
+
+  init(modelPath: String, nCtx: Int32, nThreads: Int32) throws {
+    #if canImport(llama)
+    llama_backend_init()
+    var modelParams = llama_model_default_params()
+    #if targetEnvironment(simulator)
+    modelParams.n_gpu_layers = 0
+    #else
+    modelParams.n_gpu_layers = 99
+    #endif
+    guard let loadedModel = llama_model_load_from_file(modelPath, modelParams) else {
+      throw NativeLlamaError(code: "LOAD_FAILED", message: "llama.cpp 加载 GGUF 失败，请检查文件完整性。")
+    }
+    var ctxParams = llama_context_default_params()
+    ctxParams.n_ctx = UInt32(max(512, nCtx))
+    ctxParams.n_threads = nThreads
+    ctxParams.n_threads_batch = nThreads
+    guard let loadedCtx = llama_init_from_model(loadedModel, ctxParams) else {
+      llama_model_free(loadedModel)
+      throw NativeLlamaError(code: "OOM", message: "初始化 KV Cache 上下文失败，内存可能不足。")
+    }
+    self.model = loadedModel
+    self.context = loadedCtx
+    #else
+    throw NativeLlamaError(
+      code: "LLAMA_XCFRAMEWORK_MISSING",
+      message: "iOS 原生桥接已就绪，但尚未链接 llama.xcframework。请在 Xcode 中通过 Swift Package Manager 添加 https://github.com/ggml-org/llama.cpp 后重新编译。"
+    )
+    #endif
+  }
+
+  func generate(
+    prompt: String,
+    maxTokens: Int,
+    temperature: Float,
+    shouldStop: () -> Bool,
+    onToken: (String) -> Void
+  ) throws -> Int {
+    #if canImport(llama)
+    guard let model, let context else {
+      throw NativeLlamaError(code: "MODEL_NOT_LOADED", message: "模型上下文未就绪。")
+    }
+    let vocab = llama_model_get_vocab(model)
+    let utf8Count = prompt.utf8.count
+    let maxPromptTokens = utf8Count + 16
+    var tokens = [llama_token](repeating: 0, count: maxPromptTokens)
+    let nPrompt = Int(
+      llama_tokenize(vocab, prompt, Int32(utf8Count), &tokens, Int32(maxPromptTokens), true, true)
+    )
+    guard nPrompt > 0 else {
+      throw NativeLlamaError(code: "TOKENIZE_FAILED", message: "Prompt 分词失败。")
+    }
+    tokens = Array(tokens.prefix(nPrompt))
+
+    var batch = llama_batch_get_one(&tokens, Int32(tokens.count))
+    if llama_decode(context, batch) != 0 {
+      throw NativeLlamaError(code: "DECODE_FAILED", message: "Prompt 预填充解码失败。")
+    }
+
+    let sparams = llama_sampler_chain_default_params()
+    let sampler = llama_sampler_chain_init(sparams)
+    defer { llama_sampler_free(sampler) }
+    llama_sampler_chain_add(sampler, llama_sampler_init_temp(temperature))
+    llama_sampler_chain_add(sampler, llama_sampler_init_dist(UInt32.random(in: 0...UInt32.max)))
+
+    var generated = 0
+    var pieceBuf = [CChar](repeating: 0, count: 256)
+
+    for _ in 0..<maxTokens {
+      if shouldStop() { break }
+      let nextToken = llama_sampler_sample(sampler, context, -1)
+      if llama_vocab_is_eog(vocab, nextToken) { break }
+
+      let nChars = llama_token_to_piece(vocab, nextToken, &pieceBuf, Int32(pieceBuf.count - 1), 0, true)
+      if nChars > 0 {
+        pieceBuf[Int(nChars)] = 0
+        if let piece = String(validatingUTF8: pieceBuf) {
+          onToken(piece)
+        }
+      }
+
+      generated += 1
+      var single = nextToken
+      batch = llama_batch_get_one(&single, 1)
+      if llama_decode(context, batch) != 0 { break }
+    }
+    return generated
+    #else
+    return 0
+    #endif
+  }
+
+  func dispose() {
+    #if canImport(llama)
+    if let context { llama_free(context) }
+    if let model { llama_model_free(model) }
+    context = nil
+    model = nil
+    #endif
+  }
+}

@@ -1,3 +1,5 @@
+import 'private_note.dart';
+
 enum ChatRole { user, assistant }
 
 /// 单次工具调用记录（用于对话气泡内展示工具卡片）。
@@ -39,6 +41,8 @@ class ChatMessage {
     this.isStreaming = false,
     this.isStopped = false,
     this.errorMessage,
+    this.noteDraft,
+    this.needsModelDownload = false,
   });
 
   final String id;
@@ -46,12 +50,18 @@ class ChatMessage {
   final String text;
   final List<ToolCallRecord> toolCalls;
 
-  /// 处理来源标签：`cloud`（云端协同）或后续 M2 的 `local`（本地离线）。
+  /// 处理来源标签：`cloud`（云端协同）或 M2 的 `local`（本地离线）。
   final String? source;
   final int? latencyMs;
   final bool isStreaming;
   final bool isStopped;
   final String? errorMessage;
+
+  /// ADR-2A：端侧模型提取出的「存入私人备忘」确认草稿。
+  final NoteDraft? noteDraft;
+
+  /// ADR-1A：未下载离线模型时触发对话流内下载引导卡片。
+  final bool needsModelDownload;
 
   ChatMessage copyWith({
     String? text,
@@ -61,6 +71,8 @@ class ChatMessage {
     bool? isStreaming,
     bool? isStopped,
     String? errorMessage,
+    NoteDraft? noteDraft,
+    bool? needsModelDownload,
   }) {
     return ChatMessage(
       id: id,
@@ -72,6 +84,8 @@ class ChatMessage {
       isStreaming: isStreaming ?? this.isStreaming,
       isStopped: isStopped ?? this.isStopped,
       errorMessage: errorMessage ?? this.errorMessage,
+      noteDraft: noteDraft ?? this.noteDraft,
+      needsModelDownload: needsModelDownload ?? this.needsModelDownload,
     );
   }
 }

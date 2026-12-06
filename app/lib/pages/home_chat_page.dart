@@ -2,7 +2,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/chat_message.dart';
+import '../models/local_model_info.dart';
 import '../providers/chat_provider.dart';
+import '../providers/settings_provider.dart';
+import 'notes_page.dart';
+import 'settings_page.dart';
 
 class HomeChatPage extends ConsumerStatefulWidget {
   const HomeChatPage({super.key});
@@ -45,6 +49,7 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage> {
   @override
   Widget build(BuildContext context) {
     final chatState = ref.watch(chatProvider);
+    final mode = ref.watch(settingsProvider.select((s) => s.inferenceMode));
     final theme = Theme.of(context);
 
     ref.listen<int>(
@@ -52,11 +57,44 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage> {
       (_, _) => _scrollToBottom(),
     );
 
+    void openSettings() {
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(builder: (_) => const SettingsPage()),
+      );
+    }
+
+    void openNotes() {
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(builder: (_) => const NotesPage()),
+      );
+    }
+
     return Scaffold(
       appBar: AppBar(
-        title: const Text('PocketPilot'),
+        title: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('PocketPilot'),
+            Text(
+              mode == InferenceMode.localOnly ? '仅本地隐私模式' : '云端协同模式',
+              style: theme.textTheme.labelSmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ],
+        ),
         actions: [
           _StatusChip(connectionState: chatState.connectionState),
+          IconButton(
+            tooltip: '私人备忘',
+            icon: const Icon(Icons.lock_outline_rounded),
+            onPressed: openNotes,
+          ),
+          IconButton(
+            tooltip: '设置',
+            icon: const Icon(Icons.tune_rounded),
+            onPressed: openSettings,
+          ),
           IconButton(
             tooltip: '新建对话',
             icon: const Icon(Icons.add_comment_outlined),
@@ -91,8 +129,16 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage> {
                       controller: _scrollController,
                       padding: const EdgeInsets.fromLTRB(12, 12, 12, 20),
                       itemCount: chatState.messages.length,
-                      itemBuilder: (context, index) =>
-                          _MessageBubble(message: chatState.messages[index]),
+                      itemBuilder: (context, index) {
+                        final msg = chatState.messages[index];
+                        return _MessageBubble(
+                          message: msg,
+                          onGoDownloadModel: openSettings,
+                          onSaveNoteDraft: () => ref
+                              .read(chatProvider.notifier)
+                              .confirmSaveNoteDraft(msg.id),
+                        );
+                      },
                     ),
             ),
             const Divider(height: 1),
@@ -196,9 +242,15 @@ class _DisconnectedBanner extends StatelessWidget {
 }
 
 class _MessageBubble extends StatelessWidget {
-  const _MessageBubble({required this.message});
+  const _MessageBubble({
+    required this.message,
+    required this.onGoDownloadModel,
+    required this.onSaveNoteDraft,
+  });
 
   final ChatMessage message;
+  final VoidCallback onGoDownloadModel;
+  final VoidCallback onSaveNoteDraft;
 
   @override
   Widget build(BuildContext context) {
@@ -233,6 +285,58 @@ class _MessageBubble extends StatelessWidget {
               Text(
                 '正在思考...',
                 style: TextStyle(color: colors.onSurfaceVariant, fontSize: 13),
+              ),
+            if (!isUser && message.needsModelDownload)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: FilledButton.tonalIcon(
+                  onPressed: onGoDownloadModel,
+                  icon: const Icon(Icons.download_rounded, size: 18),
+                  label: const Text('前往设置页下载离线模型'),
+                ),
+              ),
+            if (!isUser && message.noteDraft != null)
+              Container(
+                margin: const EdgeInsets.only(top: 8),
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: colors.surface,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: colors.outlineVariant),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(Icons.lock_outline, size: 15, color: colors.primary),
+                        const SizedBox(width: 6),
+                        const Text(
+                          '识别到私人备忘（仅存本地）',
+                          style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      message.noteDraft!.content,
+                      style: const TextStyle(fontSize: 13),
+                    ),
+                    const SizedBox(height: 8),
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: message.noteDraft!.isSaved
+                          ? Text(
+                              '已存入本地私人备忘',
+                              style: TextStyle(fontSize: 12, color: colors.primary),
+                            )
+                          : FilledButton.tonal(
+                              onPressed: onSaveNoteDraft,
+                              child: const Text('确认存入本地'),
+                            ),
+                    ),
+                  ],
+                ),
               ),
             if (!isUser && (message.source != null || message.isStopped))
               Padding(

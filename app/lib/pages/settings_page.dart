@@ -1,0 +1,224 @@
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../models/local_model_info.dart';
+import '../providers/settings_provider.dart';
+
+class SettingsPage extends ConsumerWidget {
+  const SettingsPage({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final settings = ref.watch(settingsProvider);
+    final notifier = ref.read(settingsProvider.notifier);
+    final theme = Theme.of(context);
+
+    final totalMb = (settings.totalDownloadedBytes / (1024 * 1024))
+        .toStringAsFixed(1);
+
+    return Scaffold(
+      appBar: AppBar(title: const Text('设置与端侧模型')),
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          Text('推理模式（端云开关）', style: theme.textTheme.titleMedium),
+          const SizedBox(height: 8),
+          Card(
+            child: RadioGroup<InferenceMode>(
+              groupValue: settings.inferenceMode,
+              onChanged: (v) {
+                if (v != null) notifier.setInferenceMode(v);
+              },
+              child: const Column(
+                children: [
+                  RadioListTile<InferenceMode>(
+                    title: Text('优先云端（M1）'),
+                    subtitle: Text('通过 FastAPI SSE 调用云端大模型与实时工具'),
+                    value: InferenceMode.cloudFirst,
+                  ),
+                  Divider(height: 1),
+                  RadioListTile<InferenceMode>(
+                    title: Text('仅本地隐私模式（M2）'),
+                    subtitle: Text('全程在手机离线运行 GGUF 模型，数据绝不出端'),
+                    value: InferenceMode.localOnly,
+                  ),
+                  Divider(height: 1),
+                  ListTile(
+                    enabled: false,
+                    leading: Icon(Icons.auto_awesome_outlined),
+                    title: Text('智能自动路由（M3 即将上线）'),
+                    subtitle: Text('简单/隐私走本地，复杂规划自动切云端'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 20),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text('离线 GGUF 模型管理', style: theme.textTheme.titleMedium),
+              Text(
+                '已占空间：$totalMb MB',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          for (final spec in LocalModelCatalog.all)
+            _ModelCard(
+              record: settings.models[spec.id]!,
+              isSelected: settings.selectedModelId == spec.id,
+              onSelect: () => notifier.selectModel(spec.id),
+              onDownload: () => notifier.downloadModel(spec.id),
+              onCancel: () => notifier.cancelDownload(spec.id),
+              onDelete: () => notifier.deleteModel(spec.id),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ModelCard extends StatelessWidget {
+  const _ModelCard({
+    required this.record,
+    required this.isSelected,
+    required this.onSelect,
+    required this.onDownload,
+    required this.onCancel,
+    required this.onDelete,
+  });
+
+  final LocalModelRecord record;
+  final bool isSelected;
+  final VoidCallback onSelect;
+  final VoidCallback onDownload;
+  final VoidCallback onCancel;
+  final VoidCallback onDelete;
+
+  @override
+  Widget build(BuildContext context) {
+    final spec = record.spec;
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+
+    return Card(
+      margin: const EdgeInsets.only(bottom: 12),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(
+          color: isSelected ? colors.primary : colors.outlineVariant,
+          width: isSelected ? 1.5 : 1,
+        ),
+      ),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: onSelect,
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      spec.displayName,
+                      style: theme.textTheme.titleSmall?.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  Chip(
+                    label: Text(spec.badge, style: const TextStyle(fontSize: 11)),
+                    visualDensity: VisualDensity.compact,
+                  ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              Text(
+                spec.description,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: colors.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(height: 10),
+              if (record.status == ModelDownloadStatus.downloading) ...[
+                LinearProgressIndicator(value: record.progress),
+                const SizedBox(height: 6),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text(
+                      '下载中 ${(record.progress * 100).toStringAsFixed(1)}%',
+                      style: theme.textTheme.bodySmall,
+                    ),
+                    TextButton(
+                      onPressed: onCancel,
+                      child: const Text('取消'),
+                    ),
+                  ],
+                ),
+              ] else if (record.status == ModelDownloadStatus.ready) ...[
+                Row(
+                  children: [
+                    Icon(Icons.check_circle, size: 16, color: colors.primary),
+                    const SizedBox(width: 6),
+                    Text(
+                      isSelected ? '已就绪 · 当前选用' : '已就绪（点击选用）',
+                      style: TextStyle(color: colors.primary, fontSize: 13),
+                    ),
+                    const Spacer(),
+                    TextButton.icon(
+                      onPressed: onDelete,
+                      icon: const Icon(Icons.delete_outline, size: 18),
+                      label: const Text('清理'),
+                    ),
+                  ],
+                ),
+              ] else ...[
+                if (record.downloadedBytes > 0) ...[
+                  LinearProgressIndicator(value: record.progress),
+                  const SizedBox(height: 6),
+                ],
+                if (record.errorMessage != null)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 6),
+                    child: Text(
+                      record.errorMessage!,
+                      style: TextStyle(color: colors.error, fontSize: 12),
+                    ),
+                  ),
+                Row(
+                  children: [
+                    Text(
+                      record.downloadedBytes > 0
+                          ? '已缓存 ${(record.downloadedBytes / (1024 * 1024)).toStringAsFixed(1)} MB（支持断点续传）'
+                          : '预计体积 ${spec.formattedSize}',
+                      style: theme.textTheme.bodySmall,
+                    ),
+                    const Spacer(),
+                    FilledButton.tonalIcon(
+                      onPressed: onDownload,
+                      icon: const Icon(Icons.download_rounded, size: 18),
+                      label: Text(
+                        record.downloadedBytes > 0
+                            ? '继续下载'
+                            : (record.status == ModelDownloadStatus.error
+                                  ? '重试下载'
+                                  : '下载'),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
