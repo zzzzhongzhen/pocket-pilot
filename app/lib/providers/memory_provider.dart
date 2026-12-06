@@ -1,8 +1,12 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../models/local_model_info.dart';
 import '../models/user_memory.dart';
 import '../services/offline_hybrid_rag.dart';
 import '../storage/local_memory_store.dart';
+import 'settings_provider.dart';
 
 final memoryRepositoryProvider = Provider<LocalMemoryRepository>(
   (ref) => SqfliteLocalMemoryStore(),
@@ -70,10 +74,17 @@ class MemoryNotifier extends Notifier<MemoryState> {
     if (candidates.isEmpty) return 0;
     try {
       final repo = ref.read(memoryRepositoryProvider);
+      final toEmbed = <UserMemory>[];
       for (final c in candidates) {
-        await repo.upsertMemory(c);
+        final saved = await repo.upsertMemory(c);
+        if (saved.embedding == null) {
+          toEmbed.add(saved);
+        }
       }
       await loadMemories();
+      for (final m in toEmbed) {
+        _scheduleMemoryEmbedding(m, repo);
+      }
       return candidates.length;
     } catch (_) {
       return 0;
@@ -87,7 +98,8 @@ class MemoryNotifier extends Notifier<MemoryState> {
   }) async {
     final trimmed = content.trim();
     if (trimmed.isEmpty) return;
-    await ref.read(memoryRepositoryProvider).upsertMemory(
+    final repo = ref.read(memoryRepositoryProvider);
+    final saved = await repo.upsertMemory(
       ExtractedMemory(
         category: category,
         factKey: 'manual_${DateTime.now().millisecondsSinceEpoch}',
@@ -96,13 +108,44 @@ class MemoryNotifier extends Notifier<MemoryState> {
       ),
     );
     await loadMemories();
+    _scheduleMemoryEmbedding(saved, repo);
   }
 
   Future<void> updateMemory(int id, String newContent) async {
     final trimmed = newContent.trim();
     if (trimmed.isEmpty) return;
-    await ref.read(memoryRepositoryProvider).updateMemoryContent(id, trimmed);
+    final repo = ref.read(memoryRepositoryProvider);
+    await repo.updateMemoryContent(id, trimmed);
     await loadMemories();
+    final updated = state.memories.where((m) => m.id == id).firstOrNull;
+    if (updated != null) {
+      _scheduleMemoryEmbedding(updated, repo);
+    }
+  }
+
+  void _scheduleMemoryEmbedding(UserMemory memory, LocalMemoryRepository repo) {
+    final embModel = ref.read(settingsProvider).embeddingModel;
+    if (embModel == null ||
+        embModel.status != ModelDownloadStatus.ready ||
+        embModel.localPath == null) {
+      return;
+    }
+    final bridge = ref.read(localLlmBridgeProvider);
+    final indexText = RagDocument.fromMemory(memory).indexableText;
+    unawaited(() async {
+      try {
+        await bridge.loadEmbeddingModel(
+          modelPath: embModel.localPath!,
+          nCtx: embModel.spec.nCtx,
+        );
+        final vec = await bridge.embedText(indexText);
+        if (vec != null && vec.isNotEmpty) {
+          await repo.updateEmbedding(memory.id, vec, embModel.spec.id);
+        }
+      } catch (_) {
+        // 写入期向量预计算失败静默忽略，检索时会自动懒补算或降级
+      }
+    }());
   }
 
   Future<void> deleteMemory(int id) async {

@@ -40,6 +40,8 @@ final chatEngineProvider = Provider<ChatEngine>((ref) {
       localModelReadyResolver: () =>
           ref.read(settingsProvider).activeModel?.status ==
           ModelDownloadStatus.ready,
+      bridge: bridge,
+      embeddingModelResolver: () => ref.read(settingsProvider).embeddingModel,
     );
   }
   return cloudEngine;

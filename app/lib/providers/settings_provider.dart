@@ -26,6 +26,8 @@ class SettingsState {
 
   LocalModelRecord? get activeModel => models[selectedModelId];
 
+  LocalModelRecord? get embeddingModel => models[LocalModelCatalog.bgeSmallZhQ8.id];
+
   int get totalDownloadedBytes {
     var total = 0;
     for (final rec in models.values) {
@@ -74,9 +76,10 @@ class SettingsNotifier extends Notifier<SettingsState> {
         'auto' => InferenceMode.auto,
         _ => InferenceMode.cloudFirst,
       };
+      final savedRecord = savedModelId != null ? state.models[savedModelId] : null;
       final selectedId =
-          (savedModelId != null && state.models.containsKey(savedModelId))
-          ? savedModelId
+          (savedRecord != null && savedRecord.spec.kind == LocalModelKind.chat)
+          ? savedModelId!
           : state.selectedModelId;
 
       state = state.copyWith(inferenceMode: mode, selectedModelId: selectedId);
@@ -131,7 +134,8 @@ class SettingsNotifier extends Notifier<SettingsState> {
   }
 
   Future<void> selectModel(String modelId) async {
-    if (!state.models.containsKey(modelId)) return;
+    final record = state.models[modelId];
+    if (record == null || record.spec.kind != LocalModelKind.chat) return;
     state = state.copyWith(selectedModelId: modelId);
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -212,9 +216,14 @@ class SettingsNotifier extends Notifier<SettingsState> {
   Future<void> deleteModel(String modelId) async {
     final record = state.models[modelId];
     if (record == null) return;
-    // 删除前先通知原生层卸载模型释放内存句柄
+    // 删除前先通知原生层卸载对应模型句柄（Chat vs Embedding 独立释放）
     try {
-      await ref.read(localLlmBridgeProvider).unloadModel();
+      final bridge = ref.read(localLlmBridgeProvider);
+      if (record.spec.kind == LocalModelKind.embedding) {
+        await bridge.unloadEmbeddingModel();
+      } else {
+        await bridge.unloadModel();
+      }
     } catch (_) {}
     await ref.read(modelDownloadServiceProvider).deleteModel(record.spec);
     _updateRecord(

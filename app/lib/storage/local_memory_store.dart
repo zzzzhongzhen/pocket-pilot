@@ -1,13 +1,17 @@
+import 'dart:typed_data';
+
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
 import '../models/user_memory.dart';
+import '../services/vector_codec.dart';
 
-/// 本地长期记忆仓库抽象（支持原子 upsert 冲突去重更新、搜索、编辑与删除）。
+/// 本地长期记忆仓库抽象（支持原子 upsert 冲突去重更新、搜索、编辑、删除与向量缓存回填）。
 abstract interface class LocalMemoryRepository {
   Future<List<UserMemory>> listMemories({String query = '', bool includePrivate = true});
   Future<UserMemory> upsertMemory(ExtractedMemory candidate);
   Future<void> updateMemoryContent(int id, String newContent);
+  Future<void> updateEmbedding(int id, Float32List vector, String modelId);
   Future<void> deleteMemory(int id);
 }
 
@@ -39,7 +43,7 @@ class PocketPilotLocalDb {
     final dbPath = p.join(dbDir, 'pocket_pilot_local.db');
     return openDatabase(
       dbPath,
-      version: 2,
+      version: 3,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE IF NOT EXISTS private_notes (
@@ -47,7 +51,9 @@ class PocketPilotLocalDb {
             content TEXT NOT NULL,
             tags TEXT NOT NULL DEFAULT '',
             created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL
+            updated_at INTEGER NOT NULL,
+            embedding BLOB,
+            embedding_model TEXT
           )
         ''');
         await db.execute(
@@ -60,12 +66,41 @@ class PocketPilotLocalDb {
         if (oldVersion < 2) {
           await _createMemoriesTable(db);
         }
+        if (oldVersion < 3) {
+          await _addColumnIfMissing(db, 'private_notes', 'embedding', 'BLOB');
+          await _addColumnIfMissing(
+            db,
+            'private_notes',
+            'embedding_model',
+            'TEXT',
+          );
+          await _addColumnIfMissing(db, 'user_memories', 'embedding', 'BLOB');
+          await _addColumnIfMissing(
+            db,
+            'user_memories',
+            'embedding_model',
+            'TEXT',
+          );
+        }
       },
     );
   }
 }
 
 Future<Database> openPocketPilotLocalDb() => PocketPilotLocalDb.open();
+
+Future<void> _addColumnIfMissing(
+  Database db,
+  String table,
+  String column,
+  String definition,
+) async {
+  final info = await db.rawQuery('PRAGMA table_info($table)');
+  final exists = info.any((row) => row['name'] == column);
+  if (!exists) {
+    await db.execute('ALTER TABLE $table ADD COLUMN $column $definition');
+  }
+}
 
 Future<void> _createMemoriesTable(Database db) async {
   await db.execute('''
@@ -75,7 +110,9 @@ Future<void> _createMemoriesTable(Database db) async {
       fact_key TEXT NOT NULL,
       content TEXT NOT NULL,
       is_private INTEGER NOT NULL DEFAULT 0,
-      updated_at INTEGER NOT NULL
+      updated_at INTEGER NOT NULL,
+      embedding BLOB,
+      embedding_model TEXT
     )
   ''');
   await db.execute(
@@ -137,7 +174,7 @@ class SqfliteLocalMemoryStore implements LocalMemoryRepository {
     final trimmedContent = candidate.content.trim();
     final privInt = candidate.isPrivate ? 1 : 0;
 
-    // 原子 ON CONFLICT upsert + 隐私单调不降级（MAX(old, new)）
+    // 原子 ON CONFLICT upsert + 隐私单调不降级（MAX(old, new)）+ 内容变化时自动清空旧向量缓存
     await db.rawInsert(
       '''
       INSERT INTO user_memories (category, fact_key, content, is_private, updated_at)
@@ -145,7 +182,15 @@ class SqfliteLocalMemoryStore implements LocalMemoryRepository {
       ON CONFLICT(category, fact_key) DO UPDATE SET
         content = excluded.content,
         is_private = MAX(user_memories.is_private, excluded.is_private),
-        updated_at = excluded.updated_at
+        updated_at = excluded.updated_at,
+        embedding = CASE
+          WHEN user_memories.content = excluded.content THEN user_memories.embedding
+          ELSE NULL
+        END,
+        embedding_model = CASE
+          WHEN user_memories.content = excluded.content THEN user_memories.embedding_model
+          ELSE NULL
+        END
       ''',
       [candidate.category.name, candidate.factKey, trimmedContent, privInt, nowMs],
     );
@@ -167,6 +212,22 @@ class SqfliteLocalMemoryStore implements LocalMemoryRepository {
       {
         'content': newContent.trim(),
         'updated_at': DateTime.now().millisecondsSinceEpoch,
+        'embedding': null,
+        'embedding_model': null,
+      },
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+  }
+
+  @override
+  Future<void> updateEmbedding(int id, Float32List vector, String modelId) async {
+    final db = await PocketPilotLocalDb.open();
+    await db.update(
+      'user_memories',
+      {
+        'embedding': VectorCodec.encode(vector),
+        'embedding_model': modelId,
       },
       where: 'id = ?',
       whereArgs: [id],
@@ -210,14 +271,18 @@ class InMemoryMemoryStore implements LocalMemoryRepository {
     );
     if (idx >= 0) {
       final old = _items[idx];
-      // 隐私单调不降级：已标记隐私的记忆绝不被自动抽取覆盖回公开
+      final trimmed = candidate.content.trim();
+      final unchanged = old.content == trimmed;
+      // 隐私单调不降级：已标记隐私的记忆绝不被自动抽取覆盖回公开；内容变更时清空旧向量缓存
       final updated = UserMemory(
         id: old.id,
         category: candidate.category,
         factKey: candidate.factKey,
-        content: candidate.content.trim(),
+        content: trimmed,
         isPrivate: old.isPrivate || candidate.isPrivate,
         updatedAt: now,
+        embedding: unchanged ? old.embedding : null,
+        embeddingModel: unchanged ? old.embeddingModel : null,
       );
       _items[idx] = updated;
       return updated;
@@ -247,6 +312,16 @@ class InMemoryMemoryStore implements LocalMemoryRepository {
       content: newContent.trim(),
       isPrivate: old.isPrivate,
       updatedAt: DateTime.now(),
+    );
+  }
+
+  @override
+  Future<void> updateEmbedding(int id, Float32List vector, String modelId) async {
+    final idx = _items.indexWhere((m) => m.id == id);
+    if (idx < 0) return;
+    _items[idx] = _items[idx].copyWith(
+      embedding: Float32List.fromList(vector),
+      embeddingModel: modelId,
     );
   }
 

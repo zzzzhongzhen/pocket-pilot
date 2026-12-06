@@ -1,9 +1,10 @@
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import '../models/private_note.dart';
 import '../models/user_memory.dart';
 
-/// 参与端侧离线 RAG 检索的统一文档结构（兼容私人备忘与长期记忆）。
+/// 参与端侧离线 RAG 检索的统一文档结构（兼容私人备忘与长期记忆，携带可选向量缓存）。
 class RagDocument {
   const RagDocument({
     required this.id,
@@ -11,6 +12,9 @@ class RagDocument {
     required this.sourceType,
     required this.isPrivate,
     this.tags = const [],
+    this.recordId,
+    this.embedding,
+    this.embeddingModel,
   });
 
   final String id;
@@ -18,21 +22,34 @@ class RagDocument {
   final String sourceType; // 'note' | 'memory'
   final bool isPrivate;
   final List<String> tags;
+  final int? recordId;
+  final Float32List? embedding;
+  final String? embeddingModel;
+
+  /// 写入时缓存与检索时补算共用的标准索引文本，确保向量语义空间一致。
+  String get indexableText =>
+      tags.isEmpty ? content : '$content ${tags.join(' ')}';
 
   factory RagDocument.fromNote(PrivateNote note) => RagDocument(
     id: 'note_${note.id}',
+    recordId: note.id,
     content: note.content,
     sourceType: 'note',
     isPrivate: true,
     tags: note.tags,
+    embedding: note.embedding,
+    embeddingModel: note.embeddingModel,
   );
 
   factory RagDocument.fromMemory(UserMemory memory) => RagDocument(
     id: 'mem_${memory.id}',
+    recordId: memory.id,
     content: memory.content,
     sourceType: 'memory',
     isPrivate: memory.isPrivate,
     tags: [memory.categoryLabel],
+    embedding: memory.embedding,
+    embeddingModel: memory.embeddingModel,
   );
 }
 
@@ -148,7 +165,7 @@ class OfflineHybridRagService {
   final TextEmbedder _embedder;
   final int rrfK;
 
-  /// 对给定文档集合执行本地离线混合检索，返回按 RRF 融合分排序的 Top-K 结果。
+  /// 同步离线混合检索（BM25 + 轻量 N-gram 特征哈希向量 + RRF 融合重排）。
   /// [includePrivate] 为 false 时强制过滤掉所有私密备忘与敏感记忆（供云端推理调用，保证隐私零泄漏）。
   List<RagHit> search({
     required String query,
@@ -166,10 +183,115 @@ class OfflineHybridRagService {
         : corpus.where((d) => !d.isPrivate).toList();
     if (candidates.isEmpty) return const [];
 
-    // ---- 路 1：BM25 词法打分 ----
-    final queryTokens = _tokenize(trimmed);
+    final bm25Scores = _computeBm25Scores(trimmed, candidates);
+    final qVec = _embedder.embed(trimmed);
+    final vecScores = <int, double>{};
+    for (var i = 0; i < candidates.length; i++) {
+      final dVec = _embedder.embed(candidates[i].indexableText);
+      vecScores[i] = _dot(qVec, dVec);
+    }
+
+    return _fuseRrf(
+      candidates: candidates,
+      bm25Scores: bm25Scores,
+      vecScores: vecScores,
+      vecThreshold: 0.14,
+      topK: topK,
+    );
+  }
+
+  /// M3.5 异步离线混合检索：
+  /// - 当端侧真实 Embedding 模型（如 `bge-small-zh-v1.5`）就绪时，优先使用神经网络句向量；
+  /// - 已命中 SQLite `BLOB` 缓存且模型版本一致的文档零推理直接复用；缺失或旧版本文档懒补算并通过 [onCacheBackfill] 回写；
+  /// - 若模型未下载、查询向量为空或原生推理异常，自动无感降级回同步 [CharNgramHashEmbedder] 检索。
+  Future<List<RagHit>> searchAsync({
+    required String query,
+    required List<RagDocument> corpus,
+    int topK = 3,
+    bool includePrivate = true,
+    String? neuralModelId,
+    Future<Float32List?> Function(String text)? neuralEmbedder,
+    Future<void> Function(RagDocument doc, Float32List vector)? onCacheBackfill,
+    double neuralVecThreshold = 0.45,
+  }) async {
+    final trimmed = query.trim();
+    if (trimmed.isEmpty || corpus.isEmpty || topK <= 0) {
+      return const [];
+    }
+
+    if (neuralModelId == null || neuralEmbedder == null) {
+      return search(
+        query: trimmed,
+        corpus: corpus,
+        topK: topK,
+        includePrivate: includePrivate,
+      );
+    }
+
+    final candidates = includePrivate
+        ? corpus
+        : corpus.where((d) => !d.isPrivate).toList();
+    if (candidates.isEmpty) return const [];
+
+    Float32List? qVec;
+    try {
+      qVec = await neuralEmbedder(trimmed);
+    } catch (_) {
+      qVec = null;
+    }
+
+    if (qVec == null || qVec.isEmpty) {
+      return search(
+        query: trimmed,
+        corpus: candidates,
+        topK: topK,
+        includePrivate: includePrivate,
+      );
+    }
+
+    final bm25Scores = _computeBm25Scores(trimmed, candidates);
+    final vecScores = <int, double>{};
+    for (var i = 0; i < candidates.length; i++) {
+      final doc = candidates[i];
+      Float32List? dVec;
+      final cached = doc.embedding;
+      if (cached != null &&
+          doc.embeddingModel == neuralModelId &&
+          cached.length == qVec.length) {
+        dVec = cached;
+      } else {
+        try {
+          final computed = await neuralEmbedder(doc.indexableText);
+          if (computed != null && computed.length == qVec.length) {
+            dVec = computed;
+            if (onCacheBackfill != null) {
+              try {
+                await onCacheBackfill(doc, computed);
+              } catch (_) {
+                // 回写失败不阻断本次检索
+              }
+            }
+          }
+        } catch (_) {
+          dVec = null;
+        }
+      }
+      vecScores[i] = dVec == null ? 0.0 : _cosineF32(qVec, dVec);
+    }
+
+    return _fuseRrf(
+      candidates: candidates,
+      bm25Scores: bm25Scores,
+      vecScores: vecScores,
+      vecThreshold: neuralVecThreshold,
+      topK: topK,
+    );
+  }
+
+  Map<int, double> _computeBm25Scores(String query, List<RagDocument> candidates) {
+    final queryTokens = _tokenize(query);
     final docTokensList = candidates
-        .map((d) => _tokenize('${d.content} ${d.tags.join(' ')}'))
+        .map((d) => _tokenize(d.indexableText))
         .toList();
     final avgDocLen =
         docTokensList.fold<int>(0, (sum, t) => sum + t.length) /
@@ -208,18 +330,17 @@ class OfflineHybridRagService {
       }
       bm25Scores[i] = score;
     }
+    return bm25Scores;
+  }
 
-    // ---- 路 2：本地向量余弦相似度 ----
-    final qVec = _embedder.embed(trimmed);
-    final vecScores = <int, double>{};
-    for (var i = 0; i < totalDocs; i++) {
-      final dVec = _embedder.embed(
-        '${candidates[i].content} ${candidates[i].tags.join(' ')}',
-      );
-      vecScores[i] = _dot(qVec, dVec);
-    }
-
-    // ---- RRF 倒排融合重排 ----
+  List<RagHit> _fuseRrf({
+    required List<RagDocument> candidates,
+    required Map<int, double> bm25Scores,
+    required Map<int, double> vecScores,
+    required double vecThreshold,
+    required int topK,
+  }) {
+    final totalDocs = candidates.length;
     final bm25Ranked = List<int>.generate(totalDocs, (i) => i)
       ..sort((a, b) => bm25Scores[b]!.compareTo(bm25Scores[a]!));
     final vecRanked = List<int>.generate(totalDocs, (i) => i)
@@ -239,14 +360,14 @@ class OfflineHybridRagService {
       final bm25 = bm25Scores[i]!;
       final vec = vecScores[i]!;
       // 过滤单字停用词偶然命中的弱噪音，避免向云端塞入无关记忆
-      if (bm25 < 0.45 && vec < 0.14) {
+      if (bm25 < 0.45 && vec < vecThreshold) {
         continue;
       }
       var rrf = 0.0;
       if (bm25 >= 0.45) {
         rrf += 1.0 / (rrfK + bm25RankMap[i]!);
       }
-      if (vec >= 0.14) {
+      if (vec >= vecThreshold) {
         rrf += 1.0 / (rrfK + vecRankMap[i]!);
       }
       hits.add(
@@ -299,5 +420,21 @@ class OfflineHybridRagService {
       sum += a[i] * b[i];
     }
     return sum;
+  }
+
+  static double _cosineF32(Float32List a, Float32List b) {
+    if (a.length != b.length || a.isEmpty) return 0.0;
+    var dot = 0.0;
+    var normA = 0.0;
+    var normB = 0.0;
+    for (var i = 0; i < a.length; i++) {
+      final av = a[i];
+      final bv = b[i];
+      dot += av * bv;
+      normA += av * av;
+      normB += bv * bv;
+    }
+    if (normA <= 0.0 || normB <= 0.0) return 0.0;
+    return dot / (math.sqrt(normA) * math.sqrt(normB));
   }
 }

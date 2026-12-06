@@ -1,7 +1,12 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../models/local_model_info.dart';
 import '../models/private_note.dart';
+import '../services/offline_hybrid_rag.dart';
 import '../storage/local_notes_store.dart';
+import 'settings_provider.dart';
 
 final notesRepositoryProvider = Provider<LocalNotesRepository>(
   (ref) => SqfliteLocalNotesStore(),
@@ -62,8 +67,35 @@ class NotesNotifier extends Notifier<NotesState> {
   }) async {
     final trimmed = content.trim();
     if (trimmed.isEmpty) return;
-    await ref.read(notesRepositoryProvider).addNote(content: trimmed, tags: tags);
+    final repo = ref.read(notesRepositoryProvider);
+    final saved = await repo.addNote(content: trimmed, tags: tags);
     await loadNotes();
+    _scheduleNoteEmbedding(saved, repo);
+  }
+
+  void _scheduleNoteEmbedding(PrivateNote note, LocalNotesRepository repo) {
+    final embModel = ref.read(settingsProvider).embeddingModel;
+    if (embModel == null ||
+        embModel.status != ModelDownloadStatus.ready ||
+        embModel.localPath == null) {
+      return;
+    }
+    final bridge = ref.read(localLlmBridgeProvider);
+    final indexText = RagDocument.fromNote(note).indexableText;
+    unawaited(() async {
+      try {
+        await bridge.loadEmbeddingModel(
+          modelPath: embModel.localPath!,
+          nCtx: embModel.spec.nCtx,
+        );
+        final vec = await bridge.embedText(indexText);
+        if (vec != null && vec.isNotEmpty) {
+          await repo.updateEmbedding(note.id, vec, embModel.spec.id);
+        }
+      } catch (_) {
+        // 写入期向量预计算失败静默忽略，检索时会自动懒补算或降级
+      }
+    }());
   }
 
   Future<void> deleteNote(int id) async {

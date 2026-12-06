@@ -1,4 +1,7 @@
+import 'dart:typed_data';
+
 import '../services/hybrid_router.dart';
+import '../services/vector_codec.dart';
 
 /// 长期记忆分类。
 enum MemoryCategory {
@@ -18,6 +21,8 @@ class UserMemory {
     required this.content,
     required this.isPrivate,
     required this.updatedAt,
+    this.embedding,
+    this.embeddingModel,
   });
 
   final int id;
@@ -28,6 +33,24 @@ class UserMemory {
   /// `true` 表示敏感记忆，仅允许本地离线 RAG 使用，严禁注入云端请求。
   final bool isPrivate;
   final DateTime updatedAt;
+  final Float32List? embedding;
+  final String? embeddingModel;
+
+  UserMemory copyWith({
+    Float32List? embedding,
+    String? embeddingModel,
+  }) {
+    return UserMemory(
+      id: id,
+      category: category,
+      factKey: factKey,
+      content: content,
+      isPrivate: isPrivate,
+      updatedAt: updatedAt,
+      embedding: embedding ?? this.embedding,
+      embeddingModel: embeddingModel ?? this.embeddingModel,
+    );
+  }
 
   String get categoryLabel => switch (category) {
     MemoryCategory.residence => '地点',
@@ -54,6 +77,8 @@ class UserMemory {
       updatedAt: DateTime.fromMillisecondsSinceEpoch(
         (map['updated_at'] as num).toInt(),
       ),
+      embedding: VectorCodec.decode(map['embedding']),
+      embeddingModel: map['embedding_model'] as String?,
     );
   }
 }

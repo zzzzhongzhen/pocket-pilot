@@ -66,11 +66,32 @@ class SettingsPage extends ConsumerWidget {
             ],
           ),
           const SizedBox(height: 8),
-          for (final spec in LocalModelCatalog.all)
+          for (final spec in LocalModelCatalog.chatModels)
             _ModelCard(
               record: settings.models[spec.id]!,
+              selectable: true,
               isSelected: settings.selectedModelId == spec.id,
               onSelect: () => notifier.selectModel(spec.id),
+              onDownload: () => notifier.downloadModel(spec.id),
+              onCancel: () => notifier.cancelDownload(spec.id),
+              onDelete: () => notifier.deleteModel(spec.id),
+            ),
+          const SizedBox(height: 12),
+          Text('离线 RAG 语义向量模型（Embedding）', style: theme.textTheme.titleMedium),
+          const SizedBox(height: 4),
+          Text(
+            '下载后离线 RAG 将自动切换为真实中文句向量检索（未下载时优雅降级为字符 N-gram 哈希检索）',
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
+          ),
+          const SizedBox(height: 8),
+          for (final spec in LocalModelCatalog.embeddingModels)
+            _ModelCard(
+              record: settings.models[spec.id]!,
+              selectable: false,
+              isSelected: false,
+              onSelect: null,
               onDownload: () => notifier.downloadModel(spec.id),
               onCancel: () => notifier.cancelDownload(spec.id),
               onDelete: () => notifier.deleteModel(spec.id),
@@ -84,6 +105,7 @@ class SettingsPage extends ConsumerWidget {
 class _ModelCard extends StatelessWidget {
   const _ModelCard({
     required this.record,
+    required this.selectable,
     required this.isSelected,
     required this.onSelect,
     required this.onDownload,
@@ -92,8 +114,9 @@ class _ModelCard extends StatelessWidget {
   });
 
   final LocalModelRecord record;
+  final bool selectable;
   final bool isSelected;
-  final VoidCallback onSelect;
+  final VoidCallback? onSelect;
   final VoidCallback onDownload;
   final VoidCallback onCancel;
   final VoidCallback onDelete;
@@ -167,7 +190,9 @@ class _ModelCard extends StatelessWidget {
                     Icon(Icons.check_circle, size: 16, color: colors.primary),
                     const SizedBox(width: 6),
                     Text(
-                      isSelected ? '已就绪 · 当前选用' : '已就绪（点击选用）',
+                      !selectable
+                          ? '已就绪 · 离线语义检索已启用'
+                          : (isSelected ? '已就绪 · 当前选用' : '已就绪（点击选用）'),
                       style: TextStyle(color: colors.primary, fontSize: 13),
                     ),
                     const Spacer(),

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -12,6 +13,7 @@ import 'package:pocket_pilot/services/hybrid_router.dart';
 import 'package:pocket_pilot/services/hybrid_router_engine.dart';
 import 'package:pocket_pilot/services/offline_hybrid_rag.dart';
 import 'package:pocket_pilot/services/sse_chat_client.dart';
+import 'package:pocket_pilot/services/vector_codec.dart';
 import 'package:pocket_pilot/storage/local_memory_store.dart';
 import 'package:pocket_pilot/storage/local_notes_store.dart';
 
@@ -344,6 +346,204 @@ void main() {
       expect(sw.elapsedMilliseconds, lessThan(200));
       await Future<void>.delayed(const Duration(milliseconds: 20));
       expect(cancelEndpointHit, isTrue);
+    });
+  });
+
+  group('M3.5 On-Device Neural Embedding & Vector Cache', () {
+    test('VectorCodec round-trips Float32List including unaligned Uint8List slices', () {
+      final original = Float32List.fromList([0.25, -0.5, 0.75, 1.0]);
+      final bytes = VectorCodec.encode(original);
+      expect(bytes.length, original.length * 4);
+
+      final decoded = VectorCodec.decode(bytes);
+      expect(decoded, isNotNull);
+      expect(decoded!.length, original.length);
+      for (var i = 0; i < original.length; i++) {
+        expect(decoded[i], closeTo(original[i], 1e-6));
+      }
+
+      // 构造 offsetInBytes = 1（非 4 字节对齐）的视图，验证不抛 AlignmentError
+      final padded = Uint8List(bytes.length + 1);
+      padded.setRange(1, padded.length, bytes);
+      final unalignedView = Uint8List.sublistView(padded, 1);
+      expect(unalignedView.offsetInBytes % 4, isNot(0));
+
+      final unalignedDecoded = VectorCodec.decode(unalignedView);
+      expect(unalignedDecoded, isNotNull);
+      for (var i = 0; i < original.length; i++) {
+        expect(unalignedDecoded![i], closeTo(original[i], 1e-6));
+      }
+
+      // 非法长度（不能被 4 整除）返回 null
+      expect(VectorCodec.decode(Uint8List.fromList([1, 2, 3])), isNull);
+    });
+
+    test('searchAsync reuses cached doc embeddings and calls embedder only once for query', () async {
+      const modelId = 'bge-small-zh-v1.5-q8';
+      final rag = OfflineHybridRagService();
+      var embedCalls = 0;
+
+      // 两个完全没有字面词重叠的文档，仅靠神经向量余弦召回
+      final corpus = [
+        RagDocument(
+          id: 'note_1',
+          recordId: 1,
+          content: '猫主子体检疫苗本放在玄关抽屉',
+          sourceType: 'note',
+          isPrivate: true,
+          embedding: Float32List.fromList([0.9, 0.1, 0.0, 0.0]),
+          embeddingModel: modelId,
+        ),
+        RagDocument(
+          id: 'note_2',
+          recordId: 2,
+          content: '公司报销发票抬头与税号',
+          sourceType: 'note',
+          isPrivate: true,
+          embedding: Float32List.fromList([0.0, 0.0, 0.9, 0.1]),
+          embeddingModel: modelId,
+        ),
+      ];
+
+      final hits = await rag.searchAsync(
+        query: '小宠物打针本子在哪',
+        corpus: corpus,
+        topK: 2,
+        includePrivate: true,
+        neuralModelId: modelId,
+        neuralEmbedder: (text) async {
+          embedCalls += 1;
+          return Float32List.fromList([0.95, 0.05, 0.0, 0.0]);
+        },
+      );
+
+      expect(embedCalls, 1); // 仅 query 调用 1 次，已缓存文档 0 次推理
+      expect(hits, hasLength(1));
+      expect(hits.single.document.id, 'note_1');
+      expect(hits.single.vectorScore, greaterThan(0.95));
+    });
+
+    test('searchAsync lazily backfills missing or old-model vectors without dimension mismatch', () async {
+      const newModelId = 'bge-small-zh-v1.5-q8';
+      final rag = OfflineHybridRagService();
+      final backfilledIds = <String>[];
+
+      final corpus = [
+        // 缺少缓存的文档
+        const RagDocument(
+          id: 'note_10',
+          recordId: 10,
+          content: '家里路由器管理密码是 8848',
+          sourceType: 'note',
+          isPrivate: true,
+        ),
+        // 旧模型（不同维度 2 维 vs 新模型 4 维），必须触发版本隔离重算
+        RagDocument(
+          id: 'mem_20',
+          recordId: 20,
+          content: '我住在深圳南山',
+          sourceType: 'memory',
+          isPrivate: false,
+          embedding: Float32List.fromList([1.0, 0.0]),
+          embeddingModel: 'legacy-embed-v0',
+        ),
+      ];
+
+      final hits = await rag.searchAsync(
+        query: '连网密码是多少',
+        corpus: corpus,
+        topK: 2,
+        includePrivate: true,
+        neuralModelId: newModelId,
+        neuralEmbedder: (text) async {
+          if (text.contains('路由器') || text.contains('连网')) {
+            return Float32List.fromList([1.0, 0.0, 0.0, 0.0]);
+          }
+          return Float32List.fromList([0.0, 1.0, 0.0, 0.0]);
+        },
+        onCacheBackfill: (doc, vec) async {
+          backfilledIds.add(doc.id);
+        },
+      );
+
+      expect(backfilledIds, containsAll(['note_10', 'mem_20']));
+      expect(hits, isNotEmpty);
+      expect(hits.first.document.id, 'note_10');
+    });
+
+    test('searchAsync gracefully falls back to CharNgramHashEmbedder when neural embedder fails', () async {
+      final rag = OfflineHybridRagService();
+      const corpus = [
+        RagDocument(
+          id: 'note_1',
+          content: '社保卡放在书房第二个抽屉',
+          sourceType: 'note',
+          isPrivate: true,
+          tags: ['证件'],
+        ),
+      ];
+
+      final hitsOnThrow = await rag.searchAsync(
+        query: '去看病要带医保卡，我放哪了',
+        corpus: corpus,
+        topK: 3,
+        includePrivate: true,
+        neuralModelId: 'bge-small-zh-v1.5-q8',
+        neuralEmbedder: (_) async => throw StateError('native plugin unavailable'),
+      );
+      expect(hitsOnThrow, hasLength(1));
+      expect(hitsOnThrow.single.document.id, 'note_1');
+
+      final hitsOnNull = await rag.searchAsync(
+        query: '去看病要带医保卡，我放哪了',
+        corpus: corpus,
+        topK: 3,
+        includePrivate: true,
+        neuralModelId: 'bge-small-zh-v1.5-q8',
+        neuralEmbedder: (_) async => null,
+      );
+      expect(hitsOnNull, hasLength(1));
+      expect(hitsOnNull.single.document.id, 'note_1');
+    });
+
+    test('Memory store invalidates cached embedding when content changes', () async {
+      final store = InMemoryMemoryStore();
+      final created = await store.upsertMemory(
+        const ExtractedMemory(
+          category: MemoryCategory.residence,
+          factKey: 'home_area',
+          content: '我住在南山',
+        ),
+      );
+      await store.updateEmbedding(
+        created.id,
+        Float32List.fromList([0.5, 0.5]),
+        'bge-small-zh-v1.5-q8',
+      );
+      expect((await store.listMemories()).single.embedding, isNotNull);
+
+      // 内容相同再次 upsert：保留缓存
+      await store.upsertMemory(
+        const ExtractedMemory(
+          category: MemoryCategory.residence,
+          factKey: 'home_area',
+          content: '我住在南山',
+        ),
+      );
+      expect((await store.listMemories()).single.embedding, isNotNull);
+
+      // 内容变更（搬家）：必须清空旧向量缓存防止语义错乱
+      await store.upsertMemory(
+        const ExtractedMemory(
+          category: MemoryCategory.residence,
+          factKey: 'home_area',
+          content: '我住在福田',
+        ),
+      );
+      final afterMove = (await store.listMemories()).single;
+      expect(afterMove.content, '我住在福田');
+      expect(afterMove.embedding, isNull);
+      expect(afterMove.embeddingModel, isNull);
     });
   });
 }

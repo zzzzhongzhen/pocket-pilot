@@ -21,13 +21,19 @@ final class LocalLlmPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
     label: "com.pocketpilot.local_llm.inference",
     qos: .userInitiated
   )
+  private let embeddingQueue = DispatchQueue(
+    label: "com.pocketpilot.local_llm.embedding",
+    qos: .userInitiated
+  )
   private let stateLock = NSLock()
 
   private var eventSink: FlutterEventSink?
   private var loadedModelPath: String?
+  private var loadedEmbeddingPath: String?
   private var activeRunId: String?
   private var cancelledRunIds = Set<String>()
   private var backend: LlamaRuntimeBackend?
+  private var embeddingBackend: LlamaEmbeddingBackend?
 
   static func register(with registrar: FlutterPluginRegistrar) {
     let instance = LocalLlmPlugin()
@@ -58,6 +64,7 @@ final class LocalLlmPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
   deinit {
     NotificationCenter.default.removeObserver(self)
     unloadModelSync()
+    unloadEmbeddingModelSync()
   }
 
   // MARK: - FlutterStreamHandler
@@ -179,10 +186,69 @@ final class LocalLlmPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
       let status: [String: Any] = [
         "loaded": loadedModelPath != nil,
         "modelPath": loadedModelPath ?? NSNull(),
+        "embeddingLoaded": loadedEmbeddingPath != nil,
         "isGenerating": activeRunId != nil,
       ]
       stateLock.unlock()
       result(status)
+
+    case "loadEmbeddingModel":
+      guard let modelPath = args["modelPath"] as? String, !modelPath.isEmpty else {
+        result(FlutterError(code: "INVALID_ARGS", message: "缺少 embedding modelPath 参数", details: nil))
+        return
+      }
+      let nCtx = (args["nCtx"] as? Int) ?? 512
+      let nThreads = (args["nThreads"] as? Int) ?? max(2, ProcessInfo.processInfo.activeProcessorCount - 2)
+      embeddingQueue.async { [weak self] in
+        guard let self else { return }
+        do {
+          let dim = try self.loadEmbeddingModelSync(path: modelPath, nCtx: nCtx, nThreads: nThreads)
+          DispatchQueue.main.async {
+            result(["loaded": true, "dimensions": dim])
+          }
+        } catch let err as NativeLlamaError {
+          DispatchQueue.main.async {
+            result(FlutterError(code: err.code, message: err.message, details: nil))
+          }
+        } catch {
+          DispatchQueue.main.async {
+            result(FlutterError(code: "EMBED_LOAD_FAILED", message: error.localizedDescription, details: nil))
+          }
+        }
+      }
+
+    case "unloadEmbeddingModel":
+      embeddingQueue.async { [weak self] in
+        self?.unloadEmbeddingModelSync()
+        DispatchQueue.main.async {
+          result(["unloaded": true])
+        }
+      }
+
+    case "embedText":
+      guard let text = args["text"] as? String, !text.isEmpty else {
+        result(FlutterError(code: "INVALID_ARGS", message: "缺少待向量化 text 参数", details: nil))
+        return
+      }
+      embeddingQueue.async { [weak self] in
+        guard let self else { return }
+        do {
+          let vector = try self.embedTextSync(text: text)
+          let data = vector.withUnsafeBufferPointer { Data(buffer: $0) }
+          let typed = FlutterStandardTypedData(float32: data)
+          DispatchQueue.main.async {
+            result(typed)
+          }
+        } catch let err as NativeLlamaError {
+          DispatchQueue.main.async {
+            result(FlutterError(code: err.code, message: err.message, details: nil))
+          }
+        } catch {
+          DispatchQueue.main.async {
+            result(FlutterError(code: "EMBED_FAILED", message: error.localizedDescription, details: nil))
+          }
+        }
+      }
 
     default:
       result(FlutterMethodNotImplemented)
@@ -206,6 +272,9 @@ final class LocalLlmPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
         "runId": "",
         "message": "检测到 iOS 系统内存警告，已自动卸载本地模型释放内存以防闪退。",
       ])
+    }
+    embeddingQueue.async { [weak self] in
+      self?.unloadEmbeddingModelSync()
     }
   }
 
@@ -243,6 +312,55 @@ final class LocalLlmPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
     loadedModelPath = nil
     stateLock.unlock()
     oldBackend?.dispose()
+  }
+
+  private func loadEmbeddingModelSync(path: String, nCtx: Int, nThreads: Int) throws -> Int {
+    guard FileManager.default.fileExists(atPath: path) else {
+      throw NativeLlamaError(code: "MODEL_NOT_FOUND", message: "未找到 Embedding 模型文件：\(path)")
+    }
+    var fileUrl = URL(fileURLWithPath: path)
+    var resourceValues = URLResourceValues()
+    resourceValues.isExcludedFromBackup = true
+    try? fileUrl.setResourceValues(resourceValues)
+
+    stateLock.lock()
+    if loadedEmbeddingPath == path, let existing = embeddingBackend {
+      stateLock.unlock()
+      return existing.dimensions
+    }
+    stateLock.unlock()
+
+    unloadEmbeddingModelSync()
+
+    let runtime = try LlamaEmbeddingBackend(
+      modelPath: path,
+      nCtx: Int32(nCtx),
+      nThreads: Int32(nThreads)
+    )
+    stateLock.lock()
+    self.embeddingBackend = runtime
+    self.loadedEmbeddingPath = path
+    stateLock.unlock()
+    return runtime.dimensions
+  }
+
+  private func unloadEmbeddingModelSync() {
+    stateLock.lock()
+    let old = embeddingBackend
+    embeddingBackend = nil
+    loadedEmbeddingPath = nil
+    stateLock.unlock()
+    old?.dispose()
+  }
+
+  private func embedTextSync(text: String) throws -> [Float] {
+    stateLock.lock()
+    let current = embeddingBackend
+    stateLock.unlock()
+    guard let current else {
+      throw NativeLlamaError(code: "EMBED_NOT_LOADED", message: "Embedding 模型尚未加载。")
+    }
+    return try current.embed(text: text)
   }
 
   private func runGenerationSync(
@@ -445,6 +563,115 @@ private final class LlamaRuntimeBackend {
     return generated
     #else
     return 0
+    #endif
+  }
+
+  func dispose() {
+    #if canImport(llama)
+    if let context { llama_free(context) }
+    if let model { llama_model_free(model) }
+    context = nil
+    model = nil
+    #endif
+  }
+}
+
+/// M3.5 · 底层 llama.cpp Embedding 适配层（专跑 25.2MB bge-small-zh-v1.5 产出 512 维 L2 归一化向量）。
+private final class LlamaEmbeddingBackend {
+  let dimensions: Int
+  #if canImport(llama)
+  private var model: OpaquePointer?
+  private var context: OpaquePointer?
+  private let maxTokens: Int
+  #endif
+
+  init(modelPath: String, nCtx: Int32, nThreads: Int32) throws {
+    #if canImport(llama)
+    llama_backend_init()
+    var modelParams = llama_model_default_params()
+    #if targetEnvironment(simulator)
+    modelParams.n_gpu_layers = 0
+    #else
+    modelParams.n_gpu_layers = 99
+    #endif
+    guard let loadedModel = llama_model_load_from_file(modelPath, modelParams) else {
+      throw NativeLlamaError(code: "EMBED_LOAD_FAILED", message: "加载 Embedding GGUF 失败。")
+    }
+    var ctxParams = llama_context_default_params()
+    let safeCtx = UInt32(max(256, nCtx))
+    ctxParams.n_ctx = safeCtx
+    ctxParams.n_batch = safeCtx
+    ctxParams.n_ubatch = safeCtx
+    ctxParams.n_threads = nThreads
+    ctxParams.n_threads_batch = nThreads
+    ctxParams.embeddings = true
+    ctxParams.pooling_type = LLAMA_POOLING_TYPE_UNSPECIFIED
+
+    guard let loadedCtx = llama_init_from_model(loadedModel, ctxParams) else {
+      llama_model_free(loadedModel)
+      throw NativeLlamaError(code: "OOM", message: "初始化 Embedding 上下文失败。")
+    }
+    self.model = loadedModel
+    self.context = loadedCtx
+    self.maxTokens = Int(safeCtx)
+    self.dimensions = Int(llama_model_n_embd(loadedModel))
+    #else
+    throw NativeLlamaError(
+      code: "LLAMA_XCFRAMEWORK_MISSING",
+      message: "未链接 llama.xcframework，无法运行端侧 Embedding。"
+    )
+    #endif
+  }
+
+  func embed(text: String) throws -> [Float] {
+    #if canImport(llama)
+    guard let model, let context else {
+      throw NativeLlamaError(code: "EMBED_NOT_LOADED", message: "Embedding 上下文未就绪。")
+    }
+    let vocab = llama_model_get_vocab(model)
+    let utf8Count = text.utf8.count
+    let capacity = max(64, utf8Count + 16)
+    var tokens = [llama_token](repeating: 0, count: capacity)
+    let nTokens = Int(
+      llama_tokenize(vocab, text, Int32(utf8Count), &tokens, Int32(capacity), true, true)
+    )
+    guard nTokens > 0 else {
+      throw NativeLlamaError(code: "TOKENIZE_FAILED", message: "Embedding 文本分词失败。")
+    }
+    let truncated = Array(tokens.prefix(min(nTokens, maxTokens)))
+
+    // 清空上下文缓存，确保每次句向量计算相互独立无污染
+    if let mem = llama_get_memory(context) {
+      llama_memory_clear(mem, true)
+    }
+
+    var mutableTokens = truncated
+    let batch = llama_batch_get_one(&mutableTokens, Int32(mutableTokens.count))
+    if llama_decode(context, batch) != 0 {
+      throw NativeLlamaError(code: "EMBED_DECODE_FAILED", message: "Embedding 前向推理失败。")
+    }
+
+    let rawPtr = llama_get_embeddings_seq(context, 0) ?? llama_get_embeddings_ith(context, -1)
+    guard let ptr = rawPtr else {
+      throw NativeLlamaError(code: "EMBED_EMPTY", message: "未能读取 Embedding 向量输出。")
+    }
+
+    var vec = [Float](repeating: 0, count: dimensions)
+    var normSq: Float = 0
+    for i in 0..<dimensions {
+      let v = ptr[i]
+      vec[i] = v
+      normSq += v * v
+    }
+    if normSq > 0 {
+      let invNorm = 1.0 / sqrt(normSq)
+      for i in 0..<dimensions {
+        vec[i] *= invNorm
+      }
+    }
+    return vec
+    #else
+    return []
     #endif
   }
 

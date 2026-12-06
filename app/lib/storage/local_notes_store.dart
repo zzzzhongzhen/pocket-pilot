@@ -1,12 +1,16 @@
+import 'dart:typed_data';
+
 import 'package:sqflite/sqflite.dart';
 
 import '../models/private_note.dart';
+import '../services/vector_codec.dart';
 import 'local_memory_store.dart';
 
-/// 本地隐私备忘仓库抽象（便于测试与后续 M4 扩展 FTS5 / 本地向量检索）。
+/// 本地隐私备忘仓库抽象（支持 SQLite 向量 BLOB 缓存回填）。
 abstract interface class LocalNotesRepository {
   Future<List<PrivateNote>> listNotes({String query = ''});
   Future<PrivateNote> addNote({required String content, List<String> tags = const []});
+  Future<void> updateEmbedding(int id, Float32List vector, String modelId);
   Future<void> deleteNote(int id);
 }
 
@@ -64,6 +68,20 @@ class SqfliteLocalNotesStore implements LocalNotesRepository {
   }
 
   @override
+  Future<void> updateEmbedding(int id, Float32List vector, String modelId) async {
+    final db = await _open();
+    await db.update(
+      'private_notes',
+      {
+        'embedding': VectorCodec.encode(vector),
+        'embedding_model': modelId,
+      },
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+  }
+
+  @override
   Future<void> deleteNote(int id) async {
     final db = await _open();
     await db.delete('private_notes', where: 'id = ?', whereArgs: [id]);
@@ -107,6 +125,16 @@ class InMemoryNotesStore implements LocalNotesRepository {
     );
     _items.add(note);
     return note;
+  }
+
+  @override
+  Future<void> updateEmbedding(int id, Float32List vector, String modelId) async {
+    final idx = _items.indexWhere((n) => n.id == id);
+    if (idx < 0) return;
+    _items[idx] = _items[idx].copyWith(
+      embedding: Float32List.fromList(vector),
+      embeddingModel: modelId,
+    );
   }
 
   @override

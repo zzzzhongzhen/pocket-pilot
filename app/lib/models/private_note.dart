@@ -1,4 +1,7 @@
 import 'dart:convert';
+import 'dart:typed_data';
+
+import '../services/vector_codec.dart';
 
 /// 本地隐私备忘实体（仅存手机本地 SQLite，严禁上传云端）。
 class PrivateNote {
@@ -8,6 +11,8 @@ class PrivateNote {
     required this.tags,
     required this.createdAt,
     required this.updatedAt,
+    this.embedding,
+    this.embeddingModel,
   });
 
   final int id;
@@ -15,6 +20,23 @@ class PrivateNote {
   final List<String> tags;
   final DateTime createdAt;
   final DateTime updatedAt;
+  final Float32List? embedding;
+  final String? embeddingModel;
+
+  PrivateNote copyWith({
+    Float32List? embedding,
+    String? embeddingModel,
+  }) {
+    return PrivateNote(
+      id: id,
+      content: content,
+      tags: tags,
+      createdAt: createdAt,
+      updatedAt: updatedAt,
+      embedding: embedding ?? this.embedding,
+      embeddingModel: embeddingModel ?? this.embeddingModel,
+    );
+  }
 
   Map<String, Object?> toDbMap() {
     return {
@@ -23,6 +45,8 @@ class PrivateNote {
       'tags': tags.join(','),
       'created_at': createdAt.millisecondsSinceEpoch,
       'updated_at': updatedAt.millisecondsSinceEpoch,
+      'embedding': embedding == null ? null : VectorCodec.encode(embedding!),
+      'embedding_model': embeddingModel,
     };
   }
 
@@ -43,6 +67,8 @@ class PrivateNote {
       updatedAt: DateTime.fromMillisecondsSinceEpoch(
         (map['updated_at'] as num).toInt(),
       ),
+      embedding: VectorCodec.decode(map['embedding']),
+      embeddingModel: map['embedding_model'] as String?,
     );
   }
 }

@@ -1,11 +1,14 @@
 import 'dart:async';
 import 'dart:collection';
+import 'dart:typed_data';
 
 import '../models/chat_event.dart';
+import '../models/local_model_info.dart';
 import '../storage/local_memory_store.dart';
 import '../storage/local_notes_store.dart';
 import 'chat_engine.dart';
 import 'hybrid_router.dart';
+import 'local_llm_bridge.dart';
 import 'offline_hybrid_rag.dart';
 
 /// M3 · 端云智能协同代理引擎：实现同一套 [ChatEngine] 接口，对上层完全透明。
@@ -19,6 +22,8 @@ class HybridRouterEngine implements ChatEngine {
     required this.memoryRepository,
     required this.localModelReadyResolver,
     this.isOfflineResolver,
+    this.bridge,
+    this.embeddingModelResolver,
   });
 
   final HybridRouter router;
@@ -29,6 +34,8 @@ class HybridRouterEngine implements ChatEngine {
   final LocalMemoryRepository memoryRepository;
   final bool Function() localModelReadyResolver;
   final bool Function()? isOfflineResolver;
+  final LocalLlmBridge? bridge;
+  final LocalModelRecord? Function()? embeddingModelResolver;
 
   @override
   ChatStreamHandle sendMessage({
@@ -89,11 +96,53 @@ class HybridRouterEngine implements ChatEngine {
             corpus.add(RagDocument.fromNote(n));
           }
         }
-        final hits = ragService.search(
+        String? neuralModelId;
+        Future<Float32List?> Function(String text)? neuralEmbedder;
+        final embRecord = embeddingModelResolver?.call();
+        if (bridge != null &&
+            embRecord != null &&
+            embRecord.status == ModelDownloadStatus.ready &&
+            embRecord.localPath != null) {
+          try {
+            await bridge!.loadEmbeddingModel(
+              modelPath: embRecord.localPath!,
+              nCtx: embRecord.spec.nCtx,
+            );
+            neuralModelId = embRecord.spec.id;
+            neuralEmbedder = bridge!.embedText;
+          } catch (_) {
+            // 原生 Embedding 未就绪时静默降级为 N-gram 特征哈希向量
+            neuralModelId = null;
+            neuralEmbedder = null;
+          }
+        }
+
+        final hits = await ragService.searchAsync(
           query: message,
           corpus: corpus,
           topK: 3,
           includePrivate: useLocal,
+          neuralModelId: neuralModelId,
+          neuralEmbedder: neuralEmbedder,
+          onCacheBackfill: neuralModelId == null
+              ? null
+              : (doc, vec) async {
+                  final recordId = doc.recordId;
+                  if (recordId == null) return;
+                  if (doc.sourceType == 'note') {
+                    await notesRepository.updateEmbedding(
+                      recordId,
+                      vec,
+                      neuralModelId!,
+                    );
+                  } else if (doc.sourceType == 'memory') {
+                    await memoryRepository.updateEmbedding(
+                      recordId,
+                      vec,
+                      neuralModelId!,
+                    );
+                  }
+                },
         );
         for (final hit in hits) {
           recalledSet.add(hit.document.content);

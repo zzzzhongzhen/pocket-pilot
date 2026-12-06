@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -65,6 +66,19 @@ class _FakeLocalLlmBridge implements LocalLlmBridge {
   Future<void> stopGeneration({required String runId}) async {
     stoppedRunId = runId;
   }
+
+  @override
+  Future<void> loadEmbeddingModel({
+    required String modelPath,
+    int nCtx = 512,
+    int nThreads = 4,
+  }) async {}
+
+  @override
+  Future<void> unloadEmbeddingModel() async {}
+
+  @override
+  Future<Float32List?> embedText(String text) async => null;
 
   Future<void> dispose() => _controller.close();
 }

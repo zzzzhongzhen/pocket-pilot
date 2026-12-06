@@ -1,6 +1,9 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:flutter/services.dart';
+
+import 'vector_codec.dart';
 
 /// 原生端侧引擎桥接异常（带结构化错误码，便于排障定位到具体层级）。
 class LocalLlmException implements Exception {
@@ -74,6 +77,16 @@ abstract interface class LocalLlmBridge {
   });
 
   Future<void> stopGeneration({required String runId});
+
+  Future<void> loadEmbeddingModel({
+    required String modelPath,
+    int nCtx = 512,
+    int nThreads = 4,
+  });
+
+  Future<void> unloadEmbeddingModel();
+
+  Future<Float32List?> embedText(String text);
 }
 
 /// 真实 PlatformChannel 实现（对齐 `docs/milestones/M2-端侧离线通车/API.md`）。
@@ -139,6 +152,48 @@ class MethodChannelLocalLlmBridge implements LocalLlmBridge {
       await _methodChannel.invokeMethod<void>('stopGeneration', {'runId': runId});
     } on MissingPluginException {
       // 忽略未注册原生插件时的停止清理
+    }
+  }
+
+  @override
+  Future<void> loadEmbeddingModel({
+    required String modelPath,
+    int nCtx = 512,
+    int nThreads = 4,
+  }) async {
+    await _invoke('loadEmbeddingModel', {
+      'modelPath': modelPath,
+      'nCtx': nCtx,
+      'nThreads': nThreads,
+    });
+  }
+
+  @override
+  Future<void> unloadEmbeddingModel() async {
+    try {
+      await _methodChannel.invokeMethod<void>(
+        'unloadEmbeddingModel',
+        const <String, Object?>{},
+      );
+    } on MissingPluginException {
+      // 忽略未注册原生插件时的卸载清理
+    }
+  }
+
+  @override
+  Future<Float32List?> embedText(String text) async {
+    try {
+      final raw = await _methodChannel.invokeMethod<Object?>('embedText', {
+        'text': text,
+      });
+      return VectorCodec.decode(raw);
+    } on MissingPluginException {
+      return null;
+    } on PlatformException catch (e) {
+      throw LocalLlmException(
+        e.code.isNotEmpty ? e.code : 'PLATFORM_ERROR',
+        e.message ?? '原生端侧 Embedding 计算失败。',
+      );
     }
   }
 
