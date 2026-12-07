@@ -67,7 +67,20 @@ final chatEngineProvider = Provider<ChatEngine>((ref) {
   final cloudEngine = SseChatClient();
 
   if (mode == InferenceMode.localOnly) {
-    return localEngine;
+    return HybridRouterEngine(
+      router: const HybridRouter(),
+      ragService: ref.watch(offlineRagServiceProvider),
+      cloudEngine: cloudEngine,
+      localEngine: localEngine,
+      notesRepository: ref.watch(notesRepositoryProvider),
+      memoryRepository: ref.watch(memoryRepositoryProvider),
+      localModelReadyResolver: () =>
+          ref.read(settingsProvider).activeModel?.status ==
+          ModelDownloadStatus.ready,
+      bridge: bridge,
+      embeddingModelResolver: () => ref.read(settingsProvider).embeddingModel,
+      forceLocal: true,
+    );
   }
   if (mode == InferenceMode.auto) {
     return HybridRouterEngine(
@@ -178,6 +191,19 @@ class ChatNotifier extends Notifier<ChatState> {
     try {
       await _cleanupStream();
 
+      // M5a：采集当前会话最近对话轮次，透传给支持上下文的端侧引擎
+      final priorHistory = <ChatHistoryTurn>[
+        for (final m in state.messages)
+          if (m.text.trim().isNotEmpty &&
+              m.errorMessage == null &&
+              m.morningBrief == null &&
+              m.screenshotDraft == null)
+            ChatHistoryTurn(
+              role: m.role == ChatRole.user ? 'user' : 'assistant',
+              content: m.text.trim(),
+            ),
+      ];
+
       final userMessage = ChatMessage(
         id: _nextMessageId('user'),
         role: ChatRole.user,
@@ -199,11 +225,18 @@ class ChatNotifier extends Notifier<ChatState> {
       );
 
       final engine = ref.read(chatEngineProvider);
-      final handle = engine.sendMessage(
-        userId: AppConfig.defaultUserId,
-        threadId: state.threadId,
-        message: text,
-      );
+      final handle = engine is ContextualChatEngine
+          ? engine.sendMessageWithHistory(
+              userId: AppConfig.defaultUserId,
+              threadId: state.threadId,
+              message: text,
+              history: priorHistory,
+            )
+          : engine.sendMessage(
+              userId: AppConfig.defaultUserId,
+              threadId: state.threadId,
+              message: text,
+            );
       _activeHandle = handle;
 
       // M3：与路由隐私判定同源，若本次命中隐私红线则强制标记 isPrivate=true，杜绝隐私逃逸
@@ -418,12 +451,19 @@ class ChatNotifier extends Notifier<ChatState> {
           originalPrompt: originalPrompt,
         );
 
-      case DoneEvent(:final source, :final latencyMs):
+      case DoneEvent(
+        :final source,
+        :final latencyMs,
+        :final ttftMs,
+        :final tokensPerSecond,
+      ):
         _updateMessage(assistantId, (msg) {
           final draft = NoteDraft.tryExtractFromText(msg.text);
           return msg.copyWith(
             source: source,
             latencyMs: latencyMs,
+            ttftMs: ttftMs,
+            tokensPerSecond: tokensPerSecond,
             isStreaming: false,
             noteDraft: draft,
           );

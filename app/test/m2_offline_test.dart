@@ -40,7 +40,11 @@ class _FakeLocalLlmBridge implements LocalLlmBridge {
     required String runId,
     required String prompt,
     int maxTokens = 512,
-    double temperature = 0.7,
+    double temperature = 0.45,
+    double topP = 0.90,
+    int topK = 40,
+    double minP = 0.05,
+    double repeatPenalty = 1.12,
   }) async {
     Future<void>.microtask(() {
       _controller.add(NativeLlmEvent(type: 'token', runId: runId, text: '已记下！\n'));

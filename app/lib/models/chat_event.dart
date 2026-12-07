@@ -185,12 +185,16 @@ final class DoneEvent extends SseEvent {
     required this.latencyMs,
     required this.promptTokens,
     required this.completionTokens,
+    this.ttftMs,
+    this.tokensPerSecond,
   });
 
   final String source;
   final int latencyMs;
   final int promptTokens;
   final int completionTokens;
+  final int? ttftMs;
+  final double? tokensPerSecond;
 }
 
 /// M4 新增：服务端 LangGraph interrupt 挂起后向客户端发出的动作请求类别。

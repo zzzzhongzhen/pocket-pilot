@@ -24,7 +24,9 @@ class NativeLlmEvent {
     this.stage,
     this.text,
     this.latencyMs,
+    this.ttftMs,
     this.completionTokens,
+    this.tokensPerSecond,
     this.code,
     this.message,
   });
@@ -34,7 +36,9 @@ class NativeLlmEvent {
   final String? stage;
   final String? text;
   final int? latencyMs;
+  final int? ttftMs;
   final int? completionTokens;
+  final double? tokensPerSecond;
   final String? code;
   final String? message;
 
@@ -49,7 +53,9 @@ class NativeLlmEvent {
       stage: map['stage']?.toString(),
       text: map['text']?.toString(),
       latencyMs: (map['latencyMs'] as num?)?.toInt(),
+      ttftMs: (map['ttftMs'] as num?)?.toInt(),
       completionTokens: (map['completionTokens'] as num?)?.toInt(),
+      tokensPerSecond: (map['tokensPerSecond'] as num?)?.toDouble(),
       code: map['code']?.toString(),
       message: map['message']?.toString(),
     );
@@ -73,7 +79,11 @@ abstract interface class LocalLlmBridge {
     required String runId,
     required String prompt,
     int maxTokens = 512,
-    double temperature = 0.7,
+    double temperature = 0.45,
+    double topP = 0.90,
+    int topK = 40,
+    double minP = 0.05,
+    double repeatPenalty = 1.12,
   });
 
   Future<void> stopGeneration({required String runId});
@@ -136,13 +146,21 @@ class MethodChannelLocalLlmBridge implements LocalLlmBridge {
     required String runId,
     required String prompt,
     int maxTokens = 512,
-    double temperature = 0.7,
+    double temperature = 0.45,
+    double topP = 0.90,
+    int topK = 40,
+    double minP = 0.05,
+    double repeatPenalty = 1.12,
   }) async {
     await _invoke('startGeneration', {
       'runId': runId,
       'prompt': prompt,
       'maxTokens': maxTokens,
       'temperature': temperature,
+      'topP': topP,
+      'topK': topK,
+      'minP': minP,
+      'repeatPenalty': repeatPenalty,
     });
   }
 

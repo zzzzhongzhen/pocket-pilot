@@ -4,38 +4,21 @@ import '../models/chat_event.dart';
 import '../models/local_model_info.dart';
 import 'chat_engine.dart';
 import 'local_llm_bridge.dart';
+import 'local_prompt_builder.dart';
 
-/// M2 端侧离线推理引擎：实现与云端完全一致的 [ChatEngine] 接口，
-/// 让 [ChatNotifier] 与 [HomeChatPage] 零重构切换端/云推理。
-class LocalLlmChatEngine implements ChatEngine {
+/// M2/M5a 端侧离线推理引擎：实现与云端完全一致的 [ChatEngine] 接口，
+/// 并通过 [ContextualChatEngine] 注入多轮历史、本地时间与优化采样链。
+class LocalLlmChatEngine implements ContextualChatEngine {
   LocalLlmChatEngine({
     required this.bridge,
     required this.activeModelResolver,
+    this.nowProvider,
   });
 
   final LocalLlmBridge bridge;
   final LocalModelRecord? Function() activeModelResolver;
+  final DateTime Function()? nowProvider;
   int _runSeq = 0;
-
-  static const String _localSystemPrompt = '''
-你是 PocketPilot 的端侧离线私人管家，回答简洁清晰。
-如果用户明确让你“记下/记录/备忘”某件私人信息（如证件位置、密码提示、个人事项），
-请在简短确认回复后，附带如下 JSON 代码块以便 App 弹出保存卡片：
-```json
-{"action": "save_note", "content": "要记住的具体内容", "tags": ["可选标签"]}
-```
-非记录类问题不要输出该 JSON。
-''';
-
-  String _buildChatMlPrompt(String userMessage, List<String> memoryContext) {
-    final memoryBlock = memoryContext.isEmpty
-        ? ''
-        : '\n以下是从用户手机本地检索到的相关备忘与个人记忆（仅本地可见）：\n'
-              '${memoryContext.map((m) => '- $m').join('\n')}\n';
-    return '<|im_start|>system\n$_localSystemPrompt$memoryBlock<|im_end|>\n'
-        '<|im_start|>user\n$userMessage<|im_end|>\n'
-        '<|im_start|>assistant\n';
-  }
 
   @override
   ChatStreamHandle sendMessage({
@@ -43,6 +26,22 @@ class LocalLlmChatEngine implements ChatEngine {
     required String threadId,
     required String message,
     List<String> memoryContext = const [],
+  }) {
+    return sendMessageWithHistory(
+      userId: userId,
+      threadId: threadId,
+      message: message,
+      memoryContext: memoryContext,
+    );
+  }
+
+  @override
+  ChatStreamHandle sendMessageWithHistory({
+    required String userId,
+    required String threadId,
+    required String message,
+    List<String> memoryContext = const [],
+    List<ChatHistoryTurn> history = const [],
   }) {
     _runSeq += 1;
     final runId = 'local_${DateTime.now().millisecondsSinceEpoch}_$_runSeq';
@@ -96,7 +95,11 @@ class LocalLlmChatEngine implements ChatEngine {
       try {
         if (!controller.isClosed) {
           controller.add(
-            StatusEvent(eventId: nextId(), runId: runId, stage: 'thinking'),
+            StatusEvent(
+              eventId: nextId(),
+              runId: runId,
+              stage: 'loading_model',
+            ),
           );
         }
 
@@ -105,6 +108,11 @@ class LocalLlmChatEngine implements ChatEngine {
           nCtx: activeModel.spec.nCtx,
         );
         if (isCancelled) return;
+        if (!controller.isClosed) {
+          controller.add(
+            StatusEvent(eventId: nextId(), runId: runId, stage: 'thinking'),
+          );
+        }
 
         final completer = Completer<void>();
         activeCompleter = completer;
@@ -152,6 +160,8 @@ class LocalLlmChatEngine implements ChatEngine {
                     latencyMs: nativeEvent.latencyMs ?? 0,
                     promptTokens: 0,
                     completionTokens: nativeEvent.completionTokens ?? 0,
+                    ttftMs: nativeEvent.ttftMs,
+                    tokensPerSecond: nativeEvent.tokensPerSecond,
                   ),
                 );
                 if (!completer.isCompleted) completer.complete();
@@ -182,9 +192,21 @@ class LocalLlmChatEngine implements ChatEngine {
           },
         );
 
+        final prompt = LocalPromptBuilder.buildChatMlPrompt(
+          userMessage: message,
+          memoryContext: memoryContext,
+          history: history,
+          now: nowProvider?.call(),
+        );
         await bridge.startGeneration(
           runId: runId,
-          prompt: _buildChatMlPrompt(message, memoryContext),
+          prompt: prompt,
+          maxTokens: 512,
+          temperature: 0.45,
+          topP: 0.90,
+          topK: 40,
+          minP: 0.05,
+          repeatPenalty: 1.12,
         );
         await completer.future;
       } on LocalLlmException catch (e) {

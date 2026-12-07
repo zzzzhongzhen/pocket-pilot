@@ -154,7 +154,11 @@ final class LocalLlmPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
         return
       }
       let maxTokens = (args["maxTokens"] as? Int) ?? 512
-      let temperature = Float((args["temperature"] as? Double) ?? 0.7)
+      let temperature = Float((args["temperature"] as? Double) ?? 0.45)
+      let topP = Float((args["topP"] as? Double) ?? 0.90)
+      let topK = Int32((args["topK"] as? Int) ?? 40)
+      let minP = Float((args["minP"] as? Double) ?? 0.05)
+      let repeatPenalty = Float((args["repeatPenalty"] as? Double) ?? 1.12)
 
       stateLock.lock()
       activeRunId = runId
@@ -169,7 +173,11 @@ final class LocalLlmPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
           runId: runId,
           prompt: prompt,
           maxTokens: maxTokens,
-          temperature: temperature
+          temperature: temperature,
+          topP: topP,
+          topK: topK,
+          minP: minP,
+          repeatPenalty: repeatPenalty
         )
       }
 
@@ -367,9 +375,14 @@ final class LocalLlmPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
     runId: String,
     prompt: String,
     maxTokens: Int,
-    temperature: Float
+    temperature: Float,
+    topP: Float,
+    topK: Int32,
+    minP: Float,
+    repeatPenalty: Float
   ) {
     let startTime = Date()
+    var firstTokenTime: Date?
     emitEvent(["type": "status", "runId": runId, "stage": "generating"])
 
     stateLock.lock()
@@ -392,6 +405,10 @@ final class LocalLlmPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
         prompt: prompt,
         maxTokens: maxTokens,
         temperature: temperature,
+        topP: topP,
+        topK: topK,
+        minP: minP,
+        repeatPenalty: repeatPenalty,
         shouldStop: { [weak self] in
           guard let self else { return true }
           self.stateLock.lock()
@@ -400,6 +417,9 @@ final class LocalLlmPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
           return cancelled
         },
         onToken: { [weak self] piece in
+          if firstTokenTime == nil {
+            firstTokenTime = Date()
+          }
           self?.emitEvent([
             "type": "token",
             "runId": runId,
@@ -413,12 +433,21 @@ final class LocalLlmPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
       stateLock.unlock()
 
       if !wasCancelled {
-        let latencyMs = Int(Date().timeIntervalSince(startTime) * 1000)
+        let now = Date()
+        let totalSec = max(0.001, now.timeIntervalSince(startTime))
+        let latencyMs = Int(totalSec * 1000)
+        let ttftMs = Int((firstTokenTime ?? now).timeIntervalSince(startTime) * 1000)
+        let decodeSec = max(0.001, now.timeIntervalSince(firstTokenTime ?? startTime))
+        let tps = generatedTokens > 0
+          ? Double(generatedTokens) / (generatedTokens > 1 ? decodeSec : totalSec)
+          : 0.0
         emitEvent([
           "type": "done",
           "runId": runId,
           "latencyMs": latencyMs,
+          "ttftMs": ttftMs,
           "completionTokens": generatedTokens,
+          "tokensPerSecond": (tps * 10).rounded() / 10,
         ])
       }
     } catch let err as NativeLlamaError {
@@ -466,6 +495,58 @@ private struct NativeLlamaError: Error {
   let message: String
 }
 
+/// M5a · 字节级 UTF-8 流式拼装器（与 Dart 侧 `Utf8StreamByteDecoder` 同构），
+/// 防止 Qwen Byte-Level BPE 将单个中文字符拆分为多个 token 时发生丢字或乱码。
+private struct Utf8StreamAssembler {
+  private var pending: [UInt8] = []
+
+  mutating func append(_ bytes: [UInt8]) -> String {
+    guard !bytes.isEmpty else { return "" }
+    pending.append(contentsOf: bytes)
+    let validLen = Self.validPrefixLength(pending)
+    guard validLen > 0 else { return "" }
+    let slice = Array(pending[0..<validLen])
+    pending.removeFirst(validLen)
+    return String(decoding: slice, as: UTF8.self)
+  }
+
+  mutating func flush() -> String {
+    guard !pending.isEmpty else { return "" }
+    let rest = pending
+    pending.removeAll(keepingCapacity: false)
+    return String(decoding: rest, as: UTF8.self)
+  }
+
+  private static func validPrefixLength(_ bytes: [UInt8]) -> Int {
+    let n = bytes.count
+    guard n > 0 else { return 0 }
+    let startCheck = max(0, n - 3)
+    var i = n - 1
+    while i >= startCheck {
+      let b = bytes[i]
+      if (b & 0xC0) == 0x80 {
+        i -= 1
+        continue
+      }
+      if (b & 0x80) == 0x00 {
+        return n
+      }
+      let expected: Int
+      if (b & 0xE0) == 0xC0 {
+        expected = 2
+      } else if (b & 0xF0) == 0xE0 {
+        expected = 3
+      } else if (b & 0xF8) == 0xF0 {
+        expected = 4
+      } else {
+        return n
+      }
+      return (n - i) < expected ? i : n
+    }
+    return n
+  }
+}
+
 /// 底层 llama.cpp C API 适配层：
 /// - 链接 `llama.xcframework`（通过 Swift Package Manager 添加 `https://github.com/ggml-org/llama.cpp`）后自动走真实 Metal 推理；
 /// - 未链接 XCFramework 时保持工程可编译，并给出明确接入指引。
@@ -489,6 +570,7 @@ private final class LlamaRuntimeBackend {
     }
     var ctxParams = llama_context_default_params()
     ctxParams.n_ctx = UInt32(max(512, nCtx))
+    ctxParams.n_batch = 512
     ctxParams.n_threads = nThreads
     ctxParams.n_threads_batch = nThreads
     guard let loadedCtx = llama_init_from_model(loadedModel, ctxParams) else {
@@ -509,6 +591,10 @@ private final class LlamaRuntimeBackend {
     prompt: String,
     maxTokens: Int,
     temperature: Float,
+    topP: Float,
+    topK: Int32,
+    minP: Float,
+    repeatPenalty: Float,
     shouldStop: () -> Bool,
     onToken: (String) -> Void
   ) throws -> Int {
@@ -516,49 +602,98 @@ private final class LlamaRuntimeBackend {
     guard let model, let context else {
       throw NativeLlamaError(code: "MODEL_NOT_LOADED", message: "模型上下文未就绪。")
     }
+
+    // M5a 关键修复 1：每轮生成前必须清空 KV Cache，彻底根治多轮上下文位置错乱与复读崩坏
+    if let mem = llama_get_memory(context) {
+      llama_memory_clear(mem, true)
+    }
+
     let vocab = llama_model_get_vocab(model)
     let utf8Count = prompt.utf8.count
-    let maxPromptTokens = utf8Count + 16
-    var tokens = [llama_token](repeating: 0, count: maxPromptTokens)
+    let maxTokenBuf = max(64, utf8Count + 32)
+    var tokens = [llama_token](repeating: 0, count: maxTokenBuf)
     let nPrompt = Int(
-      llama_tokenize(vocab, prompt, Int32(utf8Count), &tokens, Int32(maxPromptTokens), true, true)
+      llama_tokenize(vocab, prompt, Int32(utf8Count), &tokens, Int32(maxTokenBuf), true, true)
     )
     guard nPrompt > 0 else {
       throw NativeLlamaError(code: "TOKENIZE_FAILED", message: "Prompt 分词失败。")
     }
     tokens = Array(tokens.prefix(nPrompt))
 
-    var batch = llama_batch_get_one(&tokens, Int32(tokens.count))
-    if llama_decode(context, batch) != 0 {
-      throw NativeLlamaError(code: "DECODE_FAILED", message: "Prompt 预填充解码失败。")
+    // 上下文安全裁剪：为生成留足余量，防止超 n_ctx 导致 DECODE_FAILED
+    let ctxSize = Int(llama_n_ctx(context))
+    let maxPromptAllowed = max(128, ctxSize - min(maxTokens, ctxSize / 2) - 32)
+    if tokens.count > maxPromptAllowed {
+      let headCount = min(192, maxPromptAllowed / 3)
+      let tailCount = maxPromptAllowed - headCount
+      tokens = Array(tokens.prefix(headCount)) + Array(tokens.suffix(tailCount))
     }
 
+    // 分块预填充（<= n_batch=512），避免较长多轮+RAG Prompt 触发 llama_decode 失败
+    let batchLimit = 512
+    var offset = 0
+    while offset < tokens.count {
+      if shouldStop() { return 0 }
+      let chunkEnd = min(offset + batchLimit, tokens.count)
+      var chunk = Array(tokens[offset..<chunkEnd])
+      let batch = llama_batch_get_one(&chunk, Int32(chunk.count))
+      if llama_decode(context, batch) != 0 {
+        throw NativeLlamaError(code: "DECODE_FAILED", message: "Prompt 预填充解码失败。")
+      }
+      offset = chunkEnd
+    }
+
+    // M5a 关键修复 2：构建适配 Qwen2.5 1.5B/3B 小模型的完整采样链（先 top_k/top_p/min_p 裁剪，再施加重罚与低温采样）
     let sparams = llama_sampler_chain_default_params()
     let sampler = llama_sampler_chain_init(sparams)
     defer { llama_sampler_free(sampler) }
-    llama_sampler_chain_add(sampler, llama_sampler_init_temp(temperature))
+    if topK > 0 {
+      llama_sampler_chain_add(sampler, llama_sampler_init_top_k(topK))
+    }
+    if topP > 0 && topP < 1.0 {
+      llama_sampler_chain_add(sampler, llama_sampler_init_top_p(topP, 1))
+    }
+    if minP > 0 && minP < 1.0 {
+      llama_sampler_chain_add(sampler, llama_sampler_init_min_p(minP, 1))
+    }
+    if repeatPenalty > 1.0 {
+      let nVocab = llama_vocab_n_tokens(vocab)
+      llama_sampler_chain_add(
+        sampler,
+        llama_sampler_init_penalties(nVocab, 64, repeatPenalty, 0.0, 0.0)
+      )
+    }
+    llama_sampler_chain_add(sampler, llama_sampler_init_temp(max(0.05, temperature)))
     llama_sampler_chain_add(sampler, llama_sampler_init_dist(UInt32.random(in: 0...UInt32.max)))
 
     var generated = 0
     var pieceBuf = [CChar](repeating: 0, count: 256)
+    // M5a 关键修复 3：字节级 UTF-8 流式缓冲器，彻底消除 Qwen Byte-Level BPE 中文跨 token 缺字问题
+    var utf8Assembler = Utf8StreamAssembler()
 
     for _ in 0..<maxTokens {
       if shouldStop() { break }
       let nextToken = llama_sampler_sample(sampler, context, -1)
       if llama_vocab_is_eog(vocab, nextToken) { break }
 
-      let nChars = llama_token_to_piece(vocab, nextToken, &pieceBuf, Int32(pieceBuf.count - 1), 0, true)
+      let nChars = llama_token_to_piece(vocab, nextToken, &pieceBuf, Int32(pieceBuf.count), 0, false)
       if nChars > 0 {
-        pieceBuf[Int(nChars)] = 0
-        if let piece = String(validatingUTF8: pieceBuf) {
+        let rawBytes = pieceBuf.prefix(Int(nChars)).map { UInt8(bitPattern: $0) }
+        let piece = utf8Assembler.append(rawBytes)
+        if !piece.isEmpty {
           onToken(piece)
         }
       }
 
       generated += 1
       var single = nextToken
-      batch = llama_batch_get_one(&single, 1)
-      if llama_decode(context, batch) != 0 { break }
+      let nextBatch = llama_batch_get_one(&single, 1)
+      if llama_decode(context, nextBatch) != 0 { break }
+    }
+
+    let tail = utf8Assembler.flush()
+    if !tail.isEmpty {
+      onToken(tail)
     }
     return generated
     #else

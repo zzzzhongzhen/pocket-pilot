@@ -64,6 +64,8 @@ class ChatMessage {
     this.toolCalls = const [],
     this.source,
     this.latencyMs,
+    this.ttftMs,
+    this.tokensPerSecond,
     this.isStreaming = false,
     this.isStopped = false,
     this.errorMessage,
@@ -84,6 +86,8 @@ class ChatMessage {
   /// 处理来源标签：`cloud`（云端协同）或 M2 的 `local`（本地离线）。
   final String? source;
   final int? latencyMs;
+  final int? ttftMs;
+  final double? tokensPerSecond;
   final bool isStreaming;
   final bool isStopped;
   final String? errorMessage;
@@ -114,6 +118,8 @@ class ChatMessage {
     List<ToolCallRecord>? toolCalls,
     String? source,
     int? latencyMs,
+    int? ttftMs,
+    double? tokensPerSecond,
     bool? isStreaming,
     bool? isStopped,
     String? errorMessage,
@@ -132,6 +138,8 @@ class ChatMessage {
       toolCalls: toolCalls ?? this.toolCalls,
       source: source ?? this.source,
       latencyMs: latencyMs ?? this.latencyMs,
+      ttftMs: ttftMs ?? this.ttftMs,
+      tokensPerSecond: tokensPerSecond ?? this.tokensPerSecond,
       isStreaming: isStreaming ?? this.isStreaming,
       isStopped: isStopped ?? this.isStopped,
       errorMessage: errorMessage ?? this.errorMessage,

@@ -1,5 +1,8 @@
 import '../models/chat_event.dart';
 import 'hybrid_router.dart';
+import 'local_prompt_builder.dart';
+
+export 'local_prompt_builder.dart' show ChatHistoryTurn;
 
 /// 一次流式对话的句柄：对外暴露事件流、立即取消回调及路由/RAG 透明元信息。
 class ChatStreamHandle {
@@ -32,6 +35,17 @@ abstract interface class ChatEngine {
     required String threadId,
     required String message,
     List<String> memoryContext = const [],
+  });
+}
+
+/// M5a 增量扩展：支持透传最近多轮对话历史给端侧离线引擎（云端通过 thread_id Checkpointer 维护）。
+abstract interface class ContextualChatEngine implements ChatEngine {
+  ChatStreamHandle sendMessageWithHistory({
+    required String userId,
+    required String threadId,
+    required String message,
+    List<String> memoryContext = const [],
+    List<ChatHistoryTurn> history = const [],
   });
 }
 

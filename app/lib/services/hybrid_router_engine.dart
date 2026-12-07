@@ -11,8 +11,9 @@ import 'hybrid_router.dart';
 import 'local_llm_bridge.dart';
 import 'offline_hybrid_rag.dart';
 
-/// M3 · 端云智能协同代理引擎：实现同一套 [ChatEngine] 接口，对上层完全透明。
-class HybridRouterEngine implements ResumableChatEngine {
+/// M3/M5a · 端云智能协同代理引擎：实现同一套 [ChatEngine] 接口，对上层完全透明。
+/// 支持 `forceLocal: true` 让「仅本地隐私模式」也完整享有本地离线混合 RAG 与多轮上下文，且绝不触发云端。
+class HybridRouterEngine implements ResumableChatEngine, ContextualChatEngine {
   HybridRouterEngine({
     required this.router,
     required this.ragService,
@@ -24,6 +25,7 @@ class HybridRouterEngine implements ResumableChatEngine {
     this.isOfflineResolver,
     this.bridge,
     this.embeddingModelResolver,
+    this.forceLocal = false,
   });
 
   final HybridRouter router;
@@ -36,6 +38,7 @@ class HybridRouterEngine implements ResumableChatEngine {
   final bool Function()? isOfflineResolver;
   final LocalLlmBridge? bridge;
   final LocalModelRecord? Function()? embeddingModelResolver;
+  final bool forceLocal;
 
   @override
   ChatStreamHandle sendMessage({
@@ -44,11 +47,35 @@ class HybridRouterEngine implements ResumableChatEngine {
     required String message,
     List<String> memoryContext = const [],
   }) {
-    final decision = router.route(
-      message,
-      isOffline: isOfflineResolver?.call() ?? false,
-      localModelReady: localModelReadyResolver(),
+    return sendMessageWithHistory(
+      userId: userId,
+      threadId: threadId,
+      message: message,
+      memoryContext: memoryContext,
     );
+  }
+
+  @override
+  ChatStreamHandle sendMessageWithHistory({
+    required String userId,
+    required String threadId,
+    required String message,
+    List<String> memoryContext = const [],
+    List<ChatHistoryTurn> history = const [],
+  }) {
+    final decision = forceLocal
+        ? const RouteDecision(
+            target: RouteTarget.local,
+            reason: '仅本地隐私模式 · 启用离线 RAG（数据不出端）',
+            confidence: 1.0,
+            privacyLocked: true,
+            latencyUs: 0,
+          )
+        : router.route(
+            message,
+            isOffline: isOfflineResolver?.call() ?? false,
+            localModelReady: localModelReadyResolver(),
+          );
     final useLocal = decision.target == RouteTarget.local;
 
     final controller = StreamController<SseEvent>();
@@ -157,12 +184,22 @@ class HybridRouterEngine implements ResumableChatEngine {
       if (isCancelled || controller.isClosed) return;
 
       final delegate = useLocal ? localEngine : cloudEngine;
-      innerHandle = delegate.sendMessage(
-        userId: userId,
-        threadId: threadId,
-        message: message,
-        memoryContext: recalledList,
-      );
+      if (delegate is ContextualChatEngine) {
+        innerHandle = delegate.sendMessageWithHistory(
+          userId: userId,
+          threadId: threadId,
+          message: message,
+          memoryContext: recalledList,
+          history: history,
+        );
+      } else {
+        innerHandle = delegate.sendMessage(
+          userId: userId,
+          threadId: threadId,
+          message: message,
+          memoryContext: recalledList,
+        );
+      }
 
       final completer = Completer<void>();
       activeCompleter = completer;
