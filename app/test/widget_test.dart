@@ -90,7 +90,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('深圳天气怎么样'), findsOneWidget);
-    expect(find.text('已调用 get_weather'), findsOneWidget);
+    expect(find.text('已完成 · 查询实时天气'), findsOneWidget);
     expect(find.text('深圳今天24°C。'), findsOneWidget);
     expect(find.text('云端协同 · 1.2s'), findsOneWidget);
   });

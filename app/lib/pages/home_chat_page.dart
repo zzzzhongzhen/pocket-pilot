@@ -4,12 +4,16 @@ import 'package:material_ui/material_ui.dart';
 
 import '../models/chat_message.dart';
 import '../models/local_model_info.dart';
+import '../providers/calendar_provider.dart';
 import '../providers/chat_provider.dart';
 import '../providers/settings_provider.dart';
 import '../providers/speech_provider.dart';
+import '../services/message_display_sanitizer.dart';
 import '../services/morning_brief_analyzer.dart';
 import '../services/ocr_schedule_parser.dart';
 import '../widgets/markdown_message_text.dart';
+import '../widgets/pilot_avatar_widget.dart';
+import '../widgets/today_overview_panel.dart';
 import 'notes_page.dart';
 import 'settings_page.dart';
 
@@ -24,6 +28,34 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage> {
   final TextEditingController _textController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
   final FocusNode _inputFocusNode = FocusNode();
+  /// `null` 表示智能自适应（空对话自动展开总览，开聊后自动折叠为单行精简状态条）；
+  /// 用户手动点击折叠/展开按钮后尊重用户选择。
+  bool? _overviewExpandedOverride;
+  DailyWeatherSnapshot? _overviewWeather;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _loadOverviewWeather();
+    });
+  }
+
+  Future<void> _loadOverviewWeather() async {
+    if (!mounted) return;
+    final mode = ref.read(settingsProvider).inferenceMode;
+    if (mode == InferenceMode.localOnly) return;
+    try {
+      final res = await ref
+          .read(briefWeatherClientProvider)
+          .fetchDailyWeatherResult();
+      if (mounted && res.snapshot != null) {
+        setState(() => _overviewWeather = res.snapshot);
+      }
+    } catch (_) {
+      // 首页天气静默降级，不阻断首屏渲染
+    }
+  }
 
   @override
   void dispose() {
@@ -174,8 +206,27 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage> {
   Widget build(BuildContext context) {
     final chatState = ref.watch(chatProvider);
     final speechState = ref.watch(speechProvider);
+    final calendarState = ref.watch(calendarProvider);
     final mode = ref.watch(settingsProvider.select((s) => s.inferenceMode));
     final theme = Theme.of(context);
+
+    final now = DateTime.now();
+    final todayEvents = calendarState.events
+        .where(
+          (e) =>
+              e.start.year == now.year &&
+              e.start.month == now.month &&
+              e.start.day == now.day,
+        )
+        .toList(growable: false);
+    final todayConflicts = CalendarConflictDetector.detect(todayEvents).conflicts;
+    final avatarMood = speechState.isListening
+        ? PilotAvatarMood.listening
+        : chatState.isBusy
+        ? PilotAvatarMood.thinking
+        : todayConflicts.isNotEmpty
+        ? PilotAvatarMood.alert
+        : PilotAvatarMood.idle;
 
     ref.listen<int>(
       chatProvider.select((s) => s.messages.isEmpty ? 0 : s.messages.last.text.length),
@@ -275,6 +326,29 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage> {
                 message: chatState.errorMessage!,
                 onRetry: () => ref.read(chatProvider.notifier).retryLastMessage(),
               ),
+            TodayOverviewPanel(
+              mode: mode,
+              mood: avatarMood,
+              speechLevel: speechState.level,
+              todayEvents: todayEvents,
+              conflicts: todayConflicts,
+              pendingReminderCount: 0,
+              overdueReminderCount: 0,
+              weather: mode == InferenceMode.localOnly ? null : _overviewWeather,
+              collapsed: !(_overviewExpandedOverride ?? chatState.messages.isEmpty),
+              onToggleCollapse: () {
+                final currentlyExpanded =
+                    _overviewExpandedOverride ?? chatState.messages.isEmpty;
+                setState(() => _overviewExpandedOverride = !currentlyExpanded);
+              },
+              onTapBrief: () {
+                if (!chatState.isBusy) {
+                  ref.read(chatProvider.notifier).generateMorningBrief();
+                }
+              },
+              onTapSchedule: openNotes,
+              onTapReminders: openNotes,
+            ),
             Expanded(
               child: chatState.messages.isEmpty
                   ? _WelcomeEmptyView(
@@ -588,21 +662,33 @@ class _MessageBubble extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             for (final tool in message.toolCalls) _ToolCallTile(record: tool),
-            if (message.text.isNotEmpty)
-              isUser
-                  ? SelectableText(
-                      message.text,
-                      style: TextStyle(
-                        color: colors.onPrimary,
-                        fontSize: 14.5,
-                        height: 1.48,
-                      ),
-                    )
-                  : MarkdownMessageText(
-                      data: message.text,
-                      textColor: colors.onSurface,
-                    )
-            else if (message.isStreaming)
+            if (message.text.isNotEmpty) ...[
+              Builder(
+                builder: (context) {
+                  final displayText = isUser
+                      ? message.text
+                      : MessageDisplaySanitizer.stripProtocolBlocks(
+                          message.text,
+                        );
+                  if (displayText.isEmpty) {
+                    return const SizedBox.shrink();
+                  }
+                  return isUser
+                      ? SelectableText(
+                          displayText,
+                          style: TextStyle(
+                            color: colors.onPrimary,
+                            fontSize: 14.5,
+                            height: 1.48,
+                          ),
+                        )
+                      : MarkdownMessageText(
+                          data: displayText,
+                          textColor: colors.onSurface,
+                        );
+                },
+              ),
+            ] else if (message.isStreaming)
               Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
@@ -688,6 +774,35 @@ class _MessageBubble extends StatelessWidget {
                               child: const Text('确认存入本地'),
                             ),
                     ),
+                  ],
+                ),
+              ),
+            if (!isUser && message.recalledMemories.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  children: [
+                    for (final mem in message.recalledMemories.take(2))
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 3,
+                        ),
+                        decoration: BoxDecoration(
+                          color: colors.primaryContainer.withValues(alpha: 0.45),
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Text(
+                          '🧠 已结合记忆：${mem.length > 22 ? '${mem.substring(0, 22)}…' : mem}',
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: colors.primary,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ),
                   ],
                 ),
               ),
@@ -1294,7 +1409,10 @@ class _ToolCallTile extends StatelessWidget {
               ),
               const SizedBox(width: 6),
               Text(
-                record.isCompleted ? '已调用 ${record.tool}' : '正在调用 ${record.tool}...',
+                MessageDisplaySanitizer.friendlyToolLabel(
+                  record.tool,
+                  completed: record.isCompleted,
+                ),
                 style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
               ),
             ],
@@ -1552,56 +1670,26 @@ class _WelcomeEmptyView extends StatelessWidget {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
 
-    return Center(
+    return Align(
+      alignment: Alignment.topCenter,
       child: SingleChildScrollView(
-        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
+        padding: const EdgeInsets.fromLTRB(16, 10, 16, 16),
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 440),
           child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
             children: [
-              Container(
-                width: 56,
-                height: 56,
-                decoration: BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                    colors: [
-                      colors.primary,
-                      colors.primary.withValues(alpha: 0.72),
-                    ],
+              Padding(
+                padding: const EdgeInsets.only(left: 2, bottom: 10),
+                child: Text(
+                  '快捷行动',
+                  style: theme.textTheme.labelMedium?.copyWith(
+                    color: colors.onSurfaceVariant,
+                    fontWeight: FontWeight.w600,
                   ),
-                  borderRadius: BorderRadius.circular(18),
-                ),
-                child: Icon(
-                  Icons.auto_awesome_rounded,
-                  size: 28,
-                  color: colors.onPrimary,
                 ),
               ),
-              const SizedBox(height: 14),
-              Text(
-                '你好，我是 PocketPilot',
-                style: theme.textTheme.titleLarge?.copyWith(
-                  fontWeight: FontWeight.w700,
-                  letterSpacing: -0.3,
-                ),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                switch (mode) {
-                  InferenceMode.auto => '隐私事务本机秒办，复杂行程自动端云协同',
-                  InferenceMode.localOnly => '当前为纯本地隐私模式 · 离线模型与 RAG 数据不出端',
-                  InferenceMode.cloudFirst => '云端深度规划已就绪 · 支持工具调用与日历协同',
-                },
-                textAlign: TextAlign.center,
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: colors.onSurfaceVariant,
-                  height: 1.4,
-                ),
-              ),
-              const SizedBox(height: 22),
               Row(
                 children: [
                   Expanded(
