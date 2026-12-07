@@ -132,11 +132,26 @@ class SettingsPage extends ConsumerWidget {
   }
 }
 
-class _PermissionsCard extends ConsumerWidget {
+class _PermissionsCard extends ConsumerStatefulWidget {
   const _PermissionsCard();
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<_PermissionsCard> createState() => _PermissionsCardState();
+}
+
+class _PermissionsCardState extends ConsumerState<_PermissionsCard> {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        ref.read(speechProvider.notifier).refreshPermission();
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final calState = ref.watch(calendarProvider);
     final notifier = ref.read(calendarProvider.notifier);
     final status = calState.permissionStatus;

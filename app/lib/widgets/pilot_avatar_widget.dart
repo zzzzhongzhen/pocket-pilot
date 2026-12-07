@@ -130,8 +130,10 @@ class _PilotAvatarWidgetState extends State<PilotAvatarWidget>
                         'assets/avatar/pilot_avatar.png',
                         width: size,
                         height: size,
+                        cacheWidth: (size * 3).round(),
+                        cacheHeight: (size * 3).round(),
                         fit: BoxFit.cover,
-                        filterQuality: FilterQuality.high,
+                        filterQuality: FilterQuality.medium,
                         errorBuilder: (_, _, _) => Container(
                           decoration: BoxDecoration(
                             gradient: LinearGradient(

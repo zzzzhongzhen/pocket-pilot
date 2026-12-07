@@ -19,4 +19,10 @@ class SceneDelegate: FlutterSceneDelegate {
       NativeActionPlugin.dispatchDeepLink(url.absoluteString)
     }
   }
+
+  override func sceneDidEnterBackground(_ scene: UIScene) {
+    super.sceneDidEnterBackground(scene)
+    // 禁止 iOS 下次冷启动时闪现上次退后台前的旧页面截图快照，统一从干净启动屏平滑进入首页
+    UIApplication.shared.ignoreSnapshotOnNextApplicationLaunch()
+  }
 }

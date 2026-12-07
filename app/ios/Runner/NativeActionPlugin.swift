@@ -22,7 +22,17 @@ final class NativeActionPlugin: NSObject, FlutterPlugin, FlutterStreamHandler, P
   private static weak var sharedInstance: NativeActionPlugin?
   private static var pendingDeepLinkUrl: String?
 
-  private let eventStore = EKEventStore()
+  // 线程安全懒加载 EventKit 与 AudioEngine：严禁在启动注册阶段在主线程同步建连 calaccessd / CoreAudio，大幅降低冷启动耗时
+  private let eventStoreLock = NSLock()
+  private var _eventStore: EKEventStore?
+  private var eventStore: EKEventStore {
+    eventStoreLock.lock()
+    defer { eventStoreLock.unlock() }
+    if let existing = _eventStore { return existing }
+    let created = EKEventStore()
+    _eventStore = created
+    return created
+  }
   private let calendarQueue = DispatchQueue(label: "com.pocketpilot.calendar", qos: .userInitiated)
   private let reminderQueue = DispatchQueue(label: "com.pocketpilot.reminder", qos: .userInitiated)
   private let ocrQueue = DispatchQueue(label: "com.pocketpilot.ocr", qos: .userInitiated)
@@ -32,9 +42,9 @@ final class NativeActionPlugin: NSObject, FlutterPlugin, FlutterStreamHandler, P
   // M6b 深链事件流处理器
   private let deepLinkStreamHandler = DeepLinkStreamHandler()
 
-  // M5c 语音听写状态（仅在主线程访问管理生命周期）
+  // M5c 语音听写状态（仅在首次点麦克风时懒创建 AVAudioEngine，零冷启动开销）
   private var speechEventSink: FlutterEventSink?
-  private let audioEngine = AVAudioEngine()
+  private var audioEngine: AVAudioEngine?
   private var speechRecognizer: SFSpeechRecognizer?
   private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
   private var recognitionTask: SFSpeechRecognitionTask?
@@ -783,7 +793,9 @@ final class NativeActionPlugin: NSObject, FlutterPlugin, FlutterStreamHandler, P
     }
     recognitionRequest = request
 
-    let inputNode = audioEngine.inputNode
+    let engine = audioEngine ?? AVAudioEngine()
+    audioEngine = engine
+    let inputNode = engine.inputNode
     let recordingFormat = inputNode.outputFormat(forBus: 0)
     inputNode.removeTap(onBus: 0)
     inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { [weak self] buffer, _ in
@@ -792,9 +804,9 @@ final class NativeActionPlugin: NSObject, FlutterPlugin, FlutterStreamHandler, P
       self.emitNormalizedAudioLevel(from: buffer)
     }
 
-    audioEngine.prepare()
+    engine.prepare()
     do {
-      try audioEngine.start()
+      try engine.start()
     } catch {
       cleanupSpeechSession()
       result(
@@ -845,9 +857,9 @@ final class NativeActionPlugin: NSObject, FlutterPlugin, FlutterStreamHandler, P
 
   private func handleStopSpeechListening(result: @escaping FlutterResult) {
     isStoppingSpeech = true
-    if audioEngine.isRunning {
-      audioEngine.stop()
-      audioEngine.inputNode.removeTap(onBus: 0)
+    if let engine = audioEngine, engine.isRunning {
+      engine.stop()
+      engine.inputNode.removeTap(onBus: 0)
     }
     recognitionRequest?.endAudio()
     result(["stopped": true])
@@ -873,10 +885,12 @@ final class NativeActionPlugin: NSObject, FlutterPlugin, FlutterStreamHandler, P
   }
 
   private func cleanupSpeechSession() {
-    if audioEngine.isRunning {
-      audioEngine.stop()
+    if let engine = audioEngine {
+      if engine.isRunning {
+        engine.stop()
+      }
+      engine.inputNode.removeTap(onBus: 0)
     }
-    audioEngine.inputNode.removeTap(onBus: 0)
     recognitionRequest?.endAudio()
     recognitionRequest = nil
     recognitionTask?.cancel()

@@ -68,7 +68,7 @@ class SpeechNotifier extends Notifier<SpeechState> {
     ref.onDispose(() {
       unawaited(_sub?.cancel());
     });
-    unawaited(refreshPermission());
+    // 懒查询权限：避免首屏冷启动时抢占主线程发起原生 MethodChannel 调用
     return const SpeechState();
   }
 
