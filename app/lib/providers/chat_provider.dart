@@ -8,11 +8,13 @@ import '../models/chat_event.dart';
 import '../models/chat_message.dart';
 import '../models/local_model_info.dart';
 import '../models/private_note.dart';
+import '../services/brief_weather_client.dart';
 import '../services/chat_engine.dart';
 import '../services/client_action_coordinator.dart';
 import '../services/hybrid_router.dart';
 import '../services/hybrid_router_engine.dart';
 import '../services/local_llm_chat_engine.dart';
+import '../services/morning_brief_analyzer.dart';
 import '../services/ocr_repository.dart';
 import '../services/ocr_schedule_parser.dart';
 import '../services/sse_chat_client.dart';
@@ -21,6 +23,10 @@ import 'calendar_provider.dart';
 import 'memory_provider.dart';
 import 'notes_provider.dart';
 import 'settings_provider.dart';
+
+final briefWeatherClientProvider = Provider<BriefWeatherClient>(
+  (ref) => HttpBriefWeatherClient(),
+);
 
 final ocrRepositoryProvider = Provider<OcrRepository>(
   (ref) => MethodChannelOcrRepository(),
@@ -576,6 +582,64 @@ class ChatNotifier extends Notifier<ChatState> {
       event: approval.event,
       outcome: outcome,
       originalPrompt: approval.originalPrompt,
+    );
+  }
+
+  /// M4e：一键生成今日晨间简报（确定性撞车 + 带伞规则；无日程严禁编造；离线优雅降级）。
+  Future<void> generateMorningBrief({String city = '深圳'}) async {
+    if (state.isBusy || _isSending) return;
+    final sw = Stopwatch()..start();
+    final now = DateTime.now();
+    final dayStart = DateTime(now.year, now.month, now.day);
+    final dayEnd = dayStart.add(const Duration(days: 1));
+
+    final calRepo = ref.read(calendarRepositoryProvider);
+    var calendarGranted = false;
+    var todayEvents = <CalendarEventItem>[];
+    try {
+      final perm = await calRepo.getPermissionStatus();
+      calendarGranted = perm.isGranted;
+      if (calendarGranted) {
+        todayEvents = await calRepo.listEvents(start: dayStart, end: dayEnd);
+      }
+    } catch (_) {
+      calendarGranted = false;
+    }
+
+    var pendingNotesCount = 0;
+    try {
+      final notes = await ref.read(notesRepositoryProvider).listNotes();
+      pendingNotesCount = notes.length;
+    } catch (_) {}
+
+    final weather = await ref
+        .read(briefWeatherClientProvider)
+        .fetchDailyWeather(city: city);
+
+    final report = MorningBriefAnalyzer.analyze(
+      date: dayStart,
+      events: todayEvents,
+      weather: weather,
+      pendingNotesCount: pendingNotesCount,
+      calendarGranted: calendarGranted,
+    );
+    sw.stop();
+
+    final assistantId = _nextMessageId('assistant');
+    final briefMsg = ChatMessage(
+      id: assistantId,
+      role: ChatRole.assistant,
+      text: '',
+      source: weather == null ? 'local' : 'cloud',
+      latencyMs: sw.elapsedMilliseconds,
+      routeReason: '确定性排雷引擎（撞车+气象规则）',
+      morningBrief: report,
+    );
+
+    state = state.copyWith(
+      messages: [...state.messages, briefMsg],
+      connectionState: ChatConnectionState.idle,
+      clearError: true,
     );
   }
 

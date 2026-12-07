@@ -1,3 +1,4 @@
+import '../services/morning_brief_analyzer.dart';
 import '../services/ocr_schedule_parser.dart';
 import 'chat_event.dart';
 import 'private_note.dart';
@@ -72,6 +73,7 @@ class ChatMessage {
     this.recalledMemories = const [],
     this.pendingApproval,
     this.screenshotDraft,
+    this.morningBrief,
   });
 
   final String id;
@@ -104,6 +106,9 @@ class ChatMessage {
   /// M4d：离线截图 OCR 解析出的可编辑日程/备忘确认草稿。
   final ScreenshotDraftState? screenshotDraft;
 
+  /// M4e：确定性排雷的今日晨间简报卡片。
+  final MorningBriefReport? morningBrief;
+
   ChatMessage copyWith({
     String? text,
     List<ToolCallRecord>? toolCalls,
@@ -118,6 +123,7 @@ class ChatMessage {
     List<String>? recalledMemories,
     PendingApprovalState? pendingApproval,
     ScreenshotDraftState? screenshotDraft,
+    MorningBriefReport? morningBrief,
   }) {
     return ChatMessage(
       id: id,
@@ -135,6 +141,7 @@ class ChatMessage {
       recalledMemories: recalledMemories ?? this.recalledMemories,
       pendingApproval: pendingApproval ?? this.pendingApproval,
       screenshotDraft: screenshotDraft ?? this.screenshotDraft,
+      morningBrief: morningBrief ?? this.morningBrief,
     );
   }
 }

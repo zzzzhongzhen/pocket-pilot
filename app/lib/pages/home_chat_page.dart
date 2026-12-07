@@ -5,6 +5,7 @@ import '../models/chat_message.dart';
 import '../models/local_model_info.dart';
 import '../providers/chat_provider.dart';
 import '../providers/settings_provider.dart';
+import '../services/morning_brief_analyzer.dart';
 import '../services/ocr_schedule_parser.dart';
 import 'notes_page.dart';
 import 'settings_page.dart';
@@ -90,6 +91,13 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage> {
         ),
         actions: [
           _StatusChip(connectionState: chatState.connectionState),
+          IconButton(
+            tooltip: '今日简报',
+            icon: const Icon(Icons.wb_sunny_outlined),
+            onPressed: chatState.isBusy
+                ? null
+                : () => ref.read(chatProvider.notifier).generateMorningBrief(),
+          ),
           IconButton(
             tooltip: '日程与记忆',
             icon: const Icon(Icons.calendar_month_outlined),
@@ -336,6 +344,8 @@ class _MessageBubble extends StatelessWidget {
                   label: const Text('前往设置页下载离线模型'),
                 ),
               ),
+            if (!isUser && message.morningBrief != null)
+              _MorningBriefCard(report: message.morningBrief!),
             if (!isUser && message.pendingApproval != null)
               _ApprovalActionCard(
                 approval: message.pendingApproval!,
@@ -700,6 +710,133 @@ class _ScreenshotDraftCardState extends State<_ScreenshotDraftCard> {
                   child: const Text('写入日历'),
                 ),
             ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// M4e：确定性今日晨间简报卡（顶部红标撞车 + 蓝标带伞 + 真实今日日程时间轴）。
+class _MorningBriefCard extends StatelessWidget {
+  const _MorningBriefCard({required this.report});
+
+  final MorningBriefReport report;
+
+  static String _hm(DateTime dt) =>
+      '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final advisory = report.weatherAdvisory;
+
+    return Container(
+      margin: const EdgeInsets.only(top: 4),
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: colors.surface,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: colors.outlineVariant),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.wb_sunny_outlined, size: 16, color: colors.primary),
+              const SizedBox(width: 6),
+              Text(
+                '今日晨间简报（${report.date.month}/${report.date.day}）',
+                style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              if (report.conflicts.isNotEmpty)
+                Chip(
+                  avatar: Icon(Icons.error_outline, size: 15, color: colors.error),
+                  label: Text(
+                    '日程撞车 ${report.conflicts.length} 处',
+                    style: TextStyle(fontSize: 11, color: colors.error),
+                  ),
+                  visualDensity: VisualDensity.compact,
+                ),
+              if (advisory != null)
+                Chip(
+                  avatar: Icon(
+                    advisory.needUmbrella
+                        ? Icons.umbrella_outlined
+                        : Icons.wb_cloudy_outlined,
+                    size: 15,
+                    color: colors.primary,
+                  ),
+                  label: Text(
+                    advisory.needUmbrella
+                        ? '建议带伞 · ${advisory.tempMinC.toStringAsFixed(0)}–${advisory.tempMaxC.toStringAsFixed(0)}°C'
+                        : '无需带伞 · ${advisory.tempMinC.toStringAsFixed(0)}–${advisory.tempMaxC.toStringAsFixed(0)}°C',
+                    style: const TextStyle(fontSize: 11),
+                  ),
+                  visualDensity: VisualDensity.compact,
+                )
+              else
+                const Chip(
+                  label: Text('离线暂无法获取天气', style: TextStyle(fontSize: 11)),
+                  visualDensity: VisualDensity.compact,
+                ),
+            ],
+          ),
+          if (report.conflicts.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            for (final c in report.conflicts)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 4),
+                child: Text(
+                  '⚠️ 「${c.first.title}」(${_hm(c.first.start)}–${_hm(c.first.end)}) 与 '
+                  '「${c.second.title}」(${_hm(c.second.start)}–${_hm(c.second.end)}) '
+                  '重叠 ${c.overlapMinutes} 分钟',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: colors.error,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+          ],
+          if (report.events.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            for (final ev in report.events)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 2),
+                child: Row(
+                  children: [
+                    Text(
+                      ev.isAllDay ? '全天' : '${_hm(ev.start)}–${_hm(ev.end)}',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: colors.onSurfaceVariant,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        ev.title,
+                        style: const TextStyle(fontSize: 12),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+          ],
+          const SizedBox(height: 6),
+          Text(
+            report.summaryText,
+            style: TextStyle(fontSize: 12, color: colors.onSurface, height: 1.4),
           ),
         ],
       ),
