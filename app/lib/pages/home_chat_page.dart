@@ -141,6 +141,12 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage> {
                           onSaveNoteDraft: () => ref
                               .read(chatProvider.notifier)
                               .confirmSaveNoteDraft(msg.id),
+                          onApprovalDecision: (approved) => ref
+                              .read(chatProvider.notifier)
+                              .resolvePendingApproval(
+                                msg.id,
+                                approved: approved,
+                              ),
                         );
                       },
                     ),
@@ -250,11 +256,13 @@ class _MessageBubble extends StatelessWidget {
     required this.message,
     required this.onGoDownloadModel,
     required this.onSaveNoteDraft,
+    required this.onApprovalDecision,
   });
 
   final ChatMessage message;
   final VoidCallback onGoDownloadModel;
   final VoidCallback onSaveNoteDraft;
+  final ValueChanged<bool> onApprovalDecision;
 
   @override
   Widget build(BuildContext context) {
@@ -298,6 +306,11 @@ class _MessageBubble extends StatelessWidget {
                   icon: const Icon(Icons.download_rounded, size: 18),
                   label: const Text('前往设置页下载离线模型'),
                 ),
+              ),
+            if (!isUser && message.pendingApproval != null)
+              _ApprovalActionCard(
+                approval: message.pendingApproval!,
+                onDecision: onApprovalDecision,
               ),
             if (!isUser && message.noteDraft != null)
               Container(
@@ -381,6 +394,132 @@ class _MessageBubble extends StatelessWidget {
       parts.add(msg.routeReason!);
     }
     return parts.join(' · ');
+  }
+}
+
+/// M4c：高危日历改删/写入人工确认卡（红框警示 + 改动前后对比 + 确认/取消按钮）。
+class _ApprovalActionCard extends StatelessWidget {
+  const _ApprovalActionCard({
+    required this.approval,
+    required this.onDecision,
+  });
+
+  final PendingApprovalState approval;
+  final ValueChanged<bool> onDecision;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final ev = approval.event;
+    final isHighRisk = ev.riskLevel == 'high';
+    final borderColor = isHighRisk ? colors.error : colors.primary;
+    final before = ev.args['before'] is Map
+        ? Map<String, Object?>.from(ev.args['before'] as Map)
+        : null;
+    final after = ev.args['after'] is Map
+        ? Map<String, Object?>.from(ev.args['after'] as Map)
+        : null;
+
+    return Container(
+      margin: const EdgeInsets.only(top: 8),
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: colors.surface,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: borderColor, width: isHighRisk ? 1.5 : 1),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(
+                isHighRisk
+                    ? Icons.warning_amber_rounded
+                    : Icons.event_available_outlined,
+                size: 16,
+                color: borderColor,
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  isHighRisk ? '高危日历操作确认（需人工审批）' : '确认写入系统日历',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: borderColor,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(ev.summary, style: const TextStyle(fontSize: 13)),
+          if (before != null && (before['title']?.toString().isNotEmpty ?? false))
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                '原日程：${before['title']} (${before['start_iso'] ?? ''})',
+                style: TextStyle(fontSize: 12, color: colors.error),
+              ),
+            ),
+          if (after != null && (after['title']?.toString().isNotEmpty ?? false))
+            Padding(
+              padding: const EdgeInsets.only(top: 2),
+              child: Text(
+                '修改为：${after['title']} (${after['start_iso'] ?? ''})',
+                style: TextStyle(fontSize: 12, color: colors.primary),
+              ),
+            ),
+          const SizedBox(height: 10),
+          switch (approval.decision) {
+            ApprovalDecisionStatus.pending => Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                OutlinedButton(
+                  onPressed: () => onDecision(false),
+                  child: const Text('取消操作'),
+                ),
+                const SizedBox(width: 8),
+                FilledButton(
+                  style: isHighRisk
+                      ? FilledButton.styleFrom(backgroundColor: colors.error)
+                      : null,
+                  onPressed: () => onDecision(true),
+                  child: const Text('确认执行'),
+                ),
+              ],
+            ),
+            ApprovalDecisionStatus.executing => const Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                SizedBox(
+                  width: 14,
+                  height: 14,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+                SizedBox(width: 8),
+                Text('正在执行系统日历操作...', style: TextStyle(fontSize: 12)),
+              ],
+            ),
+            ApprovalDecisionStatus.approved => Align(
+              alignment: Alignment.centerRight,
+              child: Text(
+                '已确认执行',
+                style: TextStyle(fontSize: 12, color: colors.primary),
+              ),
+            ),
+            ApprovalDecisionStatus.cancelled => Align(
+              alignment: Alignment.centerRight,
+              child: Text(
+                '已取消，原日程未变动',
+                style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant),
+              ),
+            ),
+          },
+        ],
+      ),
+    );
   }
 }
 

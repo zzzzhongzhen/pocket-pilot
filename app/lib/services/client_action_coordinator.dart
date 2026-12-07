@@ -2,6 +2,7 @@ import 'dart:async';
 
 import '../models/calendar_event.dart';
 import '../models/chat_event.dart';
+import '../storage/local_memory_store.dart';
 import 'calendar_repository.dart';
 import 'free_slot_calculator.dart';
 
@@ -20,15 +21,19 @@ class ClientActionOutcome {
 
 /// M4b/M4c 客户端工具协调器：
 /// - M4b：自动静默执行只读脱敏工具（`get_calendar_free_slots`），带超时保护与零标题泄漏保证；
-/// - M4c 将在此基础上扩展审批写工具与本地幂等防重。
+/// - M4c：在用户明确点击【确认执行】后执行日历增/改/删，并结合持久化幂等表保证至多执行 1 次。
 class ClientActionCoordinator {
   ClientActionCoordinator({
     required this.calendarRepository,
+    ClientActionIdempotencyStore? idempotencyStore,
     this.clientToolTimeout = const Duration(seconds: 8),
-  });
+  }) : _idempotencyStore =
+           idempotencyStore ?? InMemoryClientActionIdempotencyStore();
 
   final CalendarRepository calendarRepository;
+  final ClientActionIdempotencyStore _idempotencyStore;
   final Duration clientToolTimeout;
+  final Map<String, Future<ClientActionOutcome>> _inFlightApprovals = {};
 
   Future<ClientActionOutcome> executeReadOnlyTool(
     ActionRequiredEvent event,
@@ -127,6 +132,181 @@ class ClientActionCoordinator {
         result: {'message': '$e'},
       );
     }
+  }
+
+  /// M4c：执行高危审批决策（拒绝=0次原生调用；批准=查本地幂等表保证至多执行 1 次原生写/改/删）。
+  Future<ClientActionOutcome> executeApprovalDecision(
+    ActionRequiredEvent event, {
+    required bool approved,
+  }) async {
+    if (!approved) {
+      return const ClientActionOutcome(
+        approved: false,
+        status: 'cancelled',
+        result: {},
+      );
+    }
+
+    final key = event.idempotencyKey.trim();
+    if (key.isNotEmpty) {
+      final inFlight = _inFlightApprovals[key];
+      if (inFlight != null) return inFlight;
+
+      final existing = await _idempotencyStore.get(key);
+      if (existing != null) {
+        return ClientActionOutcome(
+          approved: true,
+          status: existing.status,
+          result: existing.result,
+        );
+      }
+    }
+
+    final future = _executeApprovedMutation(event, key);
+    if (key.isNotEmpty) {
+      _inFlightApprovals[key] = future;
+    }
+    try {
+      return await future;
+    } finally {
+      if (key.isNotEmpty) {
+        _inFlightApprovals.remove(key);
+      }
+    }
+  }
+
+  Future<ClientActionOutcome> _executeApprovedMutation(
+    ActionRequiredEvent event,
+    String idemKey,
+  ) async {
+    try {
+      final perm = await calendarRepository.getPermissionStatus();
+      if (perm == CalendarPermissionStatus.unsupported) {
+        return const ClientActionOutcome(
+          approved: true,
+          status: 'unsupported_platform',
+          result: {},
+        );
+      }
+      if (!perm.isGranted) {
+        return const ClientActionOutcome(
+          approved: true,
+          status: 'permission_denied',
+          result: {},
+        );
+      }
+
+      late final Map<String, Object?> payload;
+      switch (event.tool) {
+        case 'delete_calendar_event':
+          final eventId = event.args['event_id']?.toString() ?? '';
+          if (eventId.isEmpty) {
+            return const ClientActionOutcome(
+              approved: true,
+              status: 'error',
+              result: {'message': '缺少待删除的 event_id'},
+            );
+          }
+          await calendarRepository.deleteEvent(eventId);
+          payload = {'deleted': true, 'event_id': eventId};
+
+        case 'update_calendar_event':
+          final eventId = event.args['event_id']?.toString() ?? '';
+          final after = event.args['after'] is Map
+              ? Map<String, Object?>.from(event.args['after'] as Map)
+              : Map<String, Object?>.from(event.args);
+          final draft = _parseDraft(after);
+          if (eventId.isEmpty || draft == null) {
+            return const ClientActionOutcome(
+              approved: true,
+              status: 'error',
+              result: {'message': '修改日程参数不完整'},
+            );
+          }
+          final updated = await calendarRepository.updateEvent(eventId, draft);
+          payload = {'updated': true, 'event_id': updated.eventId};
+
+        case 'create_calendar_event':
+          final draft = _parseDraft(event.args);
+          if (draft == null) {
+            return const ClientActionOutcome(
+              approved: true,
+              status: 'error',
+              result: {'message': '创建日程参数不完整'},
+            );
+          }
+          final created = await calendarRepository.createEvent(
+            draft,
+            idempotencyKey: idemKey.isNotEmpty ? idemKey : null,
+          );
+          payload = {'created': true, 'event_id': created.eventId};
+
+        default:
+          return ClientActionOutcome(
+            approved: true,
+            status: 'error',
+            result: {'message': '不支持的审批工具：${event.tool}'},
+          );
+      }
+
+      if (idemKey.isNotEmpty) {
+        await _idempotencyStore.save(
+          ExecutedClientActionRecord(
+            idempotencyKey: idemKey,
+            actionId: event.actionId,
+            tool: event.tool,
+            status: 'ok',
+            result: payload,
+          ),
+        );
+      }
+
+      return ClientActionOutcome(approved: true, status: 'ok', result: payload);
+    } on NativeActionException catch (e) {
+      if (e.code == 'PERMISSION_DENIED') {
+        return const ClientActionOutcome(
+          approved: true,
+          status: 'permission_denied',
+          result: {},
+        );
+      }
+      if (e.code == 'UNSUPPORTED_PLATFORM') {
+        return const ClientActionOutcome(
+          approved: true,
+          status: 'unsupported_platform',
+          result: {},
+        );
+      }
+      return ClientActionOutcome(
+        approved: true,
+        status: 'error',
+        result: {'message': e.message},
+      );
+    } catch (e) {
+      return ClientActionOutcome(
+        approved: true,
+        status: 'error',
+        result: {'message': '$e'},
+      );
+    }
+  }
+
+  static CalendarEventDraft? _parseDraft(Map<String, Object?> map) {
+    final title = map['title']?.toString().trim() ?? '';
+    final start = DateTime.tryParse(map['start_iso']?.toString() ?? '');
+    final end = DateTime.tryParse(map['end_iso']?.toString() ?? '');
+    if (title.isEmpty || start == null) return null;
+    final safeEnd = (end != null && end.isAfter(start))
+        ? end
+        : start.add(const Duration(hours: 1));
+    return CalendarEventDraft(
+      title: title,
+      start: start,
+      end: safeEnd,
+      isAllDay: map['is_all_day'] == true,
+      location: map['location']?.toString(),
+      notes: map['notes']?.toString(),
+    );
   }
 
   static DateTime? _parseDate(String? raw) {

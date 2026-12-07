@@ -1,6 +1,30 @@
+import 'chat_event.dart';
 import 'private_note.dart';
 
 enum ChatRole { user, assistant }
+
+enum ApprovalDecisionStatus { pending, executing, approved, cancelled }
+
+/// M4c：服务端 LangGraph interrupt 挂起后渲染在对话流中的审批卡片状态。
+class PendingApprovalState {
+  const PendingApprovalState({
+    required this.event,
+    this.decision = ApprovalDecisionStatus.pending,
+    this.originalPrompt = '',
+  });
+
+  final ActionRequiredEvent event;
+  final ApprovalDecisionStatus decision;
+  final String originalPrompt;
+
+  PendingApprovalState copyWith({ApprovalDecisionStatus? decision}) {
+    return PendingApprovalState(
+      event: event,
+      decision: decision ?? this.decision,
+      originalPrompt: originalPrompt,
+    );
+  }
+}
 
 /// 单次工具调用记录（用于对话气泡内展示工具卡片）。
 class ToolCallRecord {
@@ -45,6 +69,7 @@ class ChatMessage {
     this.needsModelDownload = false,
     this.routeReason,
     this.recalledMemories = const [],
+    this.pendingApproval,
   });
 
   final String id;
@@ -71,6 +96,9 @@ class ChatMessage {
   /// M3：本次对话前本地离线 RAG 召回的相关记忆摘要。
   final List<String> recalledMemories;
 
+  /// M4c：待用户审批的高危/日历写入确认卡状态。
+  final PendingApprovalState? pendingApproval;
+
   ChatMessage copyWith({
     String? text,
     List<ToolCallRecord>? toolCalls,
@@ -83,6 +111,7 @@ class ChatMessage {
     bool? needsModelDownload,
     String? routeReason,
     List<String>? recalledMemories,
+    PendingApprovalState? pendingApproval,
   }) {
     return ChatMessage(
       id: id,
@@ -98,6 +127,7 @@ class ChatMessage {
       needsModelDownload: needsModelDownload ?? this.needsModelDownload,
       routeReason: routeReason ?? this.routeReason,
       recalledMemories: recalledMemories ?? this.recalledMemories,
+      pendingApproval: pendingApproval ?? this.pendingApproval,
     );
   }
 }

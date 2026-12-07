@@ -13,14 +13,21 @@ import '../services/hybrid_router.dart';
 import '../services/hybrid_router_engine.dart';
 import '../services/local_llm_chat_engine.dart';
 import '../services/sse_chat_client.dart';
+import '../storage/local_memory_store.dart';
 import 'calendar_provider.dart';
 import 'memory_provider.dart';
 import 'notes_provider.dart';
 import 'settings_provider.dart';
 
+final clientActionIdempotencyStoreProvider =
+    Provider<ClientActionIdempotencyStore>(
+      (ref) => SqfliteClientActionIdempotencyStore(),
+    );
+
 final clientActionCoordinatorProvider = Provider<ClientActionCoordinator>(
   (ref) => ClientActionCoordinator(
     calendarRepository: ref.watch(calendarRepositoryProvider),
+    idempotencyStore: ref.watch(clientActionIdempotencyStoreProvider),
   ),
 );
 
@@ -348,6 +355,17 @@ class ChatNotifier extends Notifier<ChatState> {
             ),
           );
         } else {
+          // M4c：服务端 LangGraph interrupt 强制挂起，渲染高危审批卡等待用户明确点击
+          _updateMessage(
+            assistantId,
+            (msg) => msg.copyWith(
+              isStreaming: false,
+              pendingApproval: PendingApprovalState(
+                event: event,
+                originalPrompt: originalPrompt,
+              ),
+            ),
+          );
           state = state.copyWith(connectionState: ChatConnectionState.idle);
         }
 
@@ -501,6 +519,56 @@ class ChatNotifier extends Notifier<ChatState> {
         _activeHandle = null;
       },
       cancelOnError: true,
+    );
+  }
+
+  /// M4c：用户在审批卡上点击【确认执行】或【取消操作】（带幂等防连点守卫）。
+  Future<void> resolvePendingApproval(
+    String messageId, {
+    required bool approved,
+  }) async {
+    final target = state.messages.where((m) => m.id == messageId).firstOrNull;
+    final approval = target?.pendingApproval;
+    if (approval == null || approval.decision != ApprovalDecisionStatus.pending) {
+      return;
+    }
+
+    _updateMessage(
+      messageId,
+      (msg) => msg.copyWith(
+        isStreaming: true,
+        pendingApproval: approval.copyWith(
+          decision: ApprovalDecisionStatus.executing,
+        ),
+      ),
+    );
+
+    final coordinator = ref.read(clientActionCoordinatorProvider);
+    final outcome = await coordinator.executeApprovalDecision(
+      approval.event,
+      approved: approved,
+    );
+
+    _updateMessage(
+      messageId,
+      (msg) => msg.copyWith(
+        pendingApproval: approval.copyWith(
+          decision: approved
+              ? ApprovalDecisionStatus.approved
+              : ApprovalDecisionStatus.cancelled,
+        ),
+      ),
+    );
+
+    if (approved && outcome.status == 'ok') {
+      unawaited(ref.read(calendarProvider.notifier).refresh());
+    }
+
+    await _resumeCloudStream(
+      assistantId: messageId,
+      event: approval.event,
+      outcome: outcome,
+      originalPrompt: approval.originalPrompt,
     );
   }
 

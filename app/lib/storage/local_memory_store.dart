@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:path/path.dart' as p;
@@ -43,7 +44,7 @@ class PocketPilotLocalDb {
     final dbPath = p.join(dbDir, 'pocket_pilot_local.db');
     return openDatabase(
       dbPath,
-      version: 3,
+      version: 4,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE IF NOT EXISTS private_notes (
@@ -61,6 +62,7 @@ class PocketPilotLocalDb {
           'ON private_notes(updated_at DESC)',
         );
         await _createMemoriesTable(db);
+        await _createExecutedActionsTable(db);
       },
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 2) {
@@ -81,6 +83,9 @@ class PocketPilotLocalDb {
             'embedding_model',
             'TEXT',
           );
+        }
+        if (oldVersion < 4) {
+          await _createExecutedActionsTable(db);
         }
       },
     );
@@ -119,6 +124,100 @@ Future<void> _createMemoriesTable(Database db) async {
     'CREATE UNIQUE INDEX IF NOT EXISTS idx_user_memories_key '
     'ON user_memories(category, fact_key)',
   );
+}
+
+Future<void> _createExecutedActionsTable(Database db) async {
+  await db.execute('''
+    CREATE TABLE IF NOT EXISTS executed_client_actions (
+      idempotency_key TEXT PRIMARY KEY,
+      action_id TEXT NOT NULL,
+      tool TEXT NOT NULL,
+      status TEXT NOT NULL,
+      result_json TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    )
+  ''');
+}
+
+/// M4c 本地幂等执行记录：防止双击确认或弱网重放导致二次改删原生日历。
+class ExecutedClientActionRecord {
+  const ExecutedClientActionRecord({
+    required this.idempotencyKey,
+    required this.actionId,
+    required this.tool,
+    required this.status,
+    required this.result,
+  });
+
+  final String idempotencyKey;
+  final String actionId;
+  final String tool;
+  final String status;
+  final Map<String, Object?> result;
+}
+
+abstract interface class ClientActionIdempotencyStore {
+  Future<ExecutedClientActionRecord?> get(String idempotencyKey);
+  Future<void> save(ExecutedClientActionRecord record);
+}
+
+class SqfliteClientActionIdempotencyStore
+    implements ClientActionIdempotencyStore {
+  @override
+  Future<ExecutedClientActionRecord?> get(String idempotencyKey) async {
+    final db = await PocketPilotLocalDb.open();
+    final rows = await db.query(
+      'executed_client_actions',
+      where: 'idempotency_key = ?',
+      whereArgs: [idempotencyKey],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    final row = rows.first;
+    final rawJson = (row['result_json'] as String?) ?? '{}';
+    final decoded = jsonDecode(rawJson);
+    final resultMap = decoded is Map
+        ? Map<String, Object?>.from(decoded)
+        : <String, Object?>{};
+    return ExecutedClientActionRecord(
+      idempotencyKey: row['idempotency_key'] as String,
+      actionId: row['action_id'] as String,
+      tool: row['tool'] as String,
+      status: row['status'] as String,
+      result: resultMap,
+    );
+  }
+
+  @override
+  Future<void> save(ExecutedClientActionRecord record) async {
+    final db = await PocketPilotLocalDb.open();
+    await db.insert(
+      'executed_client_actions',
+      {
+        'idempotency_key': record.idempotencyKey,
+        'action_id': record.actionId,
+        'tool': record.tool,
+        'status': record.status,
+        'result_json': jsonEncode(record.result),
+        'created_at': DateTime.now().millisecondsSinceEpoch,
+      },
+      conflictAlgorithm: ConflictAlgorithm.ignore,
+    );
+  }
+}
+
+class InMemoryClientActionIdempotencyStore
+    implements ClientActionIdempotencyStore {
+  final Map<String, ExecutedClientActionRecord> _records = {};
+
+  @override
+  Future<ExecutedClientActionRecord?> get(String idempotencyKey) async =>
+      _records[idempotencyKey];
+
+  @override
+  Future<void> save(ExecutedClientActionRecord record) async {
+    _records.putIfAbsent(record.idempotencyKey, () => record);
+  }
 }
 
 class SqfliteLocalMemoryStore implements LocalMemoryRepository {

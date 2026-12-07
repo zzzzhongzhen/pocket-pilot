@@ -20,6 +20,7 @@ from app.tools.client_tools import (
     APPROVAL_REQUIRED_TOOL_NAMES,
     CLIENT_TOOL_NAMES,
     CLIENT_TOOLS,
+    HIGH_RISK_TOOL_NAMES,
 )
 
 
@@ -27,6 +28,7 @@ SYSTEM_PROMPT = """你是 PocketPilot，一名行动与日程管家。
 回答应简洁、清晰，并优先给出可执行的下一步。
 涉及当前时间、日期、天气等实时事实时，必须调用相应工具，严禁依赖训练记忆猜测。
 需要了解用户某几天是否有空以安排日程时，可调用 get_calendar_free_slots 向手机端请求脱敏后的空闲时间段。
+需要创建、修改或删除系统日历日程时，调用对应日历工具（服务端会自动暂停等待手机端人工确认）。
 遵循来源分治原则：工具结果只用于实时事实；对话历史只用于记住用户明确说过的背景、偏好和上下文。
 """
 
@@ -46,7 +48,49 @@ def _format_client_tool_summary(tool_name: str, args: dict[str, Any]) -> str:
         start_d = args.get("start_date", "")
         end_d = args.get("end_date", "")
         return f"在手机本地计算 {start_d} 至 {end_d} 的空闲时段（仅传空档，不传标题）"
+    if tool_name == "delete_calendar_event":
+        title = args.get("before_title") or args.get("event_id", "")
+        return f"删除系统日历日程「{title}」"
+    if tool_name == "update_calendar_event":
+        before_title = args.get("before_title") or args.get("title", "")
+        after_title = args.get("title", before_title)
+        return f"修改系统日历日程「{before_title}」→「{after_title}」"
+    if tool_name == "create_calendar_event":
+        title = args.get("title", "新日程")
+        return f"写入新日程「{title}」到系统日历"
     return f"执行客户端原生动作：{tool_name}"
+
+
+def _normalize_client_action_args(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+    """为高危改删操作构造结构化 before / after 前后对比，便于手机端审批卡清晰渲染。"""
+    if tool_name == "delete_calendar_event":
+        return {
+            "event_id": args.get("event_id", ""),
+            "before": {
+                "title": args.get("before_title", ""),
+                "start_iso": args.get("before_start_iso", ""),
+                "end_iso": args.get("before_end_iso", ""),
+                "location": args.get("location", ""),
+            },
+            "after": None,
+        }
+    if tool_name == "update_calendar_event":
+        return {
+            "event_id": args.get("event_id", ""),
+            "before": {
+                "title": args.get("before_title", ""),
+                "start_iso": args.get("before_start_iso", ""),
+                "end_iso": args.get("before_end_iso", ""),
+            },
+            "after": {
+                "title": args.get("title", ""),
+                "start_iso": args.get("start_iso", ""),
+                "end_iso": args.get("end_iso", ""),
+                "location": args.get("location", ""),
+                "notes": args.get("notes", ""),
+            },
+        }
+    return args
 
 
 def _build_tool_message_from_resume(
@@ -161,14 +205,16 @@ def build_agent_graph(
             args = raw_args if isinstance(raw_args, dict) else {"input": raw_args}
 
             is_approval = tool_name in APPROVAL_REQUIRED_TOOL_NAMES
+            is_high_risk = tool_name in HIGH_RISK_TOOL_NAMES
             action_id = f"act_{call_id}"
+            normalized_args = _normalize_client_action_args(tool_name, args)
             interrupt_payload: dict[str, Any] = {
                 "action_id": action_id,
                 "kind": "approval" if is_approval else "client_tool_request",
-                "risk_level": "high" if is_approval else "read_only",
+                "risk_level": "high" if is_high_risk else ("normal" if is_approval else "read_only"),
                 "tool": tool_name,
                 "tool_call_id": call_id,
-                "args": args,
+                "args": normalized_args,
                 "summary": _format_client_tool_summary(tool_name, args),
             }
             resume_value = interrupt(interrupt_payload)
