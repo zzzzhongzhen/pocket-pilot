@@ -5,6 +5,7 @@ import '../models/chat_message.dart';
 import '../models/local_model_info.dart';
 import '../providers/chat_provider.dart';
 import '../providers/settings_provider.dart';
+import '../services/ocr_schedule_parser.dart';
 import 'notes_page.dart';
 import 'settings_page.dart';
 
@@ -147,6 +148,19 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage> {
                                 msg.id,
                                 approved: approved,
                               ),
+                          onScreenshotDraftEdit: (title, location) => ref
+                              .read(chatProvider.notifier)
+                              .updateScreenshotDraft(
+                                msg.id,
+                                title: title,
+                                location: location,
+                              ),
+                          onSaveScreenshotCalendar: () => ref
+                              .read(chatProvider.notifier)
+                              .saveScreenshotDraftToCalendar(msg.id),
+                          onSaveScreenshotNote: () => ref
+                              .read(chatProvider.notifier)
+                              .saveScreenshotDraftToNote(msg.id),
                         );
                       },
                     ),
@@ -156,6 +170,15 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage> {
               padding: const EdgeInsets.fromLTRB(12, 8, 12, 10),
               child: Row(
                 children: [
+                  IconButton(
+                    tooltip: '离线截图识别',
+                    icon: const Icon(Icons.image_outlined),
+                    onPressed: chatState.isBusy
+                        ? null
+                        : () => ref
+                              .read(chatProvider.notifier)
+                              .importScreenshotForOcr(),
+                  ),
                   Expanded(
                     child: TextField(
                       controller: _textController,
@@ -257,12 +280,18 @@ class _MessageBubble extends StatelessWidget {
     required this.onGoDownloadModel,
     required this.onSaveNoteDraft,
     required this.onApprovalDecision,
+    required this.onScreenshotDraftEdit,
+    required this.onSaveScreenshotCalendar,
+    required this.onSaveScreenshotNote,
   });
 
   final ChatMessage message;
   final VoidCallback onGoDownloadModel;
   final VoidCallback onSaveNoteDraft;
   final ValueChanged<bool> onApprovalDecision;
+  final void Function(String title, String location) onScreenshotDraftEdit;
+  final VoidCallback onSaveScreenshotCalendar;
+  final VoidCallback onSaveScreenshotNote;
 
   @override
   Widget build(BuildContext context) {
@@ -311,6 +340,13 @@ class _MessageBubble extends StatelessWidget {
               _ApprovalActionCard(
                 approval: message.pendingApproval!,
                 onDecision: onApprovalDecision,
+              ),
+            if (!isUser && message.screenshotDraft != null)
+              _ScreenshotDraftCard(
+                draft: message.screenshotDraft!,
+                onChanged: onScreenshotDraftEdit,
+                onSaveCalendar: onSaveScreenshotCalendar,
+                onSaveNote: onSaveScreenshotNote,
               ),
             if (!isUser && message.noteDraft != null)
               Container(
@@ -517,6 +553,154 @@ class _ApprovalActionCard extends StatelessWidget {
               ),
             ),
           },
+        ],
+      ),
+    );
+  }
+}
+
+/// M4d：离线截图 OCR 解析确认卡（支持残缺结果降级手动编辑、折叠原文预览与一键落地）。
+class _ScreenshotDraftCard extends StatefulWidget {
+  const _ScreenshotDraftCard({
+    required this.draft,
+    required this.onChanged,
+    required this.onSaveCalendar,
+    required this.onSaveNote,
+  });
+
+  final ScreenshotDraftState draft;
+  final void Function(String title, String location) onChanged;
+  final VoidCallback onSaveCalendar;
+  final VoidCallback onSaveNote;
+
+  @override
+  State<_ScreenshotDraftCard> createState() => _ScreenshotDraftCardState();
+}
+
+class _ScreenshotDraftCardState extends State<_ScreenshotDraftCard> {
+  late final TextEditingController _titleCtrl = TextEditingController(
+    text: widget.draft.title,
+  );
+  late final TextEditingController _locationCtrl = TextEditingController(
+    text: widget.draft.location ?? '',
+  );
+  bool _showRawText = false;
+
+  @override
+  void dispose() {
+    _titleCtrl.dispose();
+    _locationCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final draft = widget.draft;
+    final start = draft.start;
+    final end = draft.end;
+    final timeStr =
+        '${start.year}-${start.month.toString().padLeft(2, '0')}-${start.day.toString().padLeft(2, '0')} '
+        '${start.hour.toString().padLeft(2, '0')}:${start.minute.toString().padLeft(2, '0')}–'
+        '${end.hour.toString().padLeft(2, '0')}:${end.minute.toString().padLeft(2, '0')}';
+
+    return Container(
+      margin: const EdgeInsets.only(top: 8),
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: colors.surface,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(
+          color: draft.isDegraded ? colors.tertiary : colors.outlineVariant,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.document_scanner_outlined, size: 16, color: colors.primary),
+              const SizedBox(width: 6),
+              const Expanded(
+                child: Text(
+                  '离线截图解析（原图不出端）',
+                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                ),
+              ),
+              TextButton(
+                onPressed: () => setState(() => _showRawText = !_showRawText),
+                child: Text(_showRawText ? '收起原文' : '查看原文'),
+              ),
+            ],
+          ),
+          if (draft.isDegraded && draft.degradedReason != null)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Text(
+                draft.degradedReason!,
+                style: TextStyle(fontSize: 12, color: colors.error),
+              ),
+            ),
+          if (_showRawText && draft.rawText.isNotEmpty)
+            Container(
+              width: double.infinity,
+              margin: const EdgeInsets.only(bottom: 8),
+              padding: const EdgeInsets.all(8),
+              decoration: BoxDecoration(
+                color: colors.surfaceContainerHighest,
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: Text(draft.rawText, style: const TextStyle(fontSize: 12)),
+            ),
+          TextField(
+            key: const Key('ocr_draft_title_field'),
+            controller: _titleCtrl,
+            enabled: !draft.isCalendarSaved,
+            decoration: const InputDecoration(
+              labelText: '日程标题（可手动编辑）',
+              border: OutlineInputBorder(),
+              isDense: true,
+            ),
+            onChanged: (v) => widget.onChanged(v, _locationCtrl.text),
+          ),
+          const SizedBox(height: 8),
+          TextField(
+            controller: _locationCtrl,
+            enabled: !draft.isCalendarSaved,
+            decoration: const InputDecoration(
+              labelText: '地点（可选）',
+              border: OutlineInputBorder(),
+              isDense: true,
+            ),
+            onChanged: (v) => widget.onChanged(_titleCtrl.text, v),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            '时间：$timeStr',
+            style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant),
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            alignment: WrapAlignment.end,
+            children: [
+              if (draft.isNoteSaved)
+                Text('已存本地备忘', style: TextStyle(fontSize: 12, color: colors.primary))
+              else
+                OutlinedButton(
+                  onPressed: widget.onSaveNote,
+                  child: const Text('存本地备忘'),
+                ),
+              if (draft.isCalendarSaved)
+                Text('已写入系统日历', style: TextStyle(fontSize: 12, color: colors.primary))
+              else
+                FilledButton(
+                  onPressed: widget.onSaveCalendar,
+                  child: const Text('写入日历'),
+                ),
+            ],
+          ),
         ],
       ),
     );

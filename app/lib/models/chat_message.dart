@@ -1,3 +1,4 @@
+import '../services/ocr_schedule_parser.dart';
 import 'chat_event.dart';
 import 'private_note.dart';
 
@@ -70,6 +71,7 @@ class ChatMessage {
     this.routeReason,
     this.recalledMemories = const [],
     this.pendingApproval,
+    this.screenshotDraft,
   });
 
   final String id;
@@ -99,6 +101,9 @@ class ChatMessage {
   /// M4c：待用户审批的高危/日历写入确认卡状态。
   final PendingApprovalState? pendingApproval;
 
+  /// M4d：离线截图 OCR 解析出的可编辑日程/备忘确认草稿。
+  final ScreenshotDraftState? screenshotDraft;
+
   ChatMessage copyWith({
     String? text,
     List<ToolCallRecord>? toolCalls,
@@ -112,6 +117,7 @@ class ChatMessage {
     String? routeReason,
     List<String>? recalledMemories,
     PendingApprovalState? pendingApproval,
+    ScreenshotDraftState? screenshotDraft,
   }) {
     return ChatMessage(
       id: id,
@@ -128,6 +134,7 @@ class ChatMessage {
       routeReason: routeReason ?? this.routeReason,
       recalledMemories: recalledMemories ?? this.recalledMemories,
       pendingApproval: pendingApproval ?? this.pendingApproval,
+      screenshotDraft: screenshotDraft ?? this.screenshotDraft,
     );
   }
 }

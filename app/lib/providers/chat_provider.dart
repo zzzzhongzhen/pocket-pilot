@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../config/app_config.dart';
+import '../models/calendar_event.dart';
 import '../models/chat_event.dart';
 import '../models/chat_message.dart';
 import '../models/local_model_info.dart';
@@ -12,12 +13,18 @@ import '../services/client_action_coordinator.dart';
 import '../services/hybrid_router.dart';
 import '../services/hybrid_router_engine.dart';
 import '../services/local_llm_chat_engine.dart';
+import '../services/ocr_repository.dart';
+import '../services/ocr_schedule_parser.dart';
 import '../services/sse_chat_client.dart';
 import '../storage/local_memory_store.dart';
 import 'calendar_provider.dart';
 import 'memory_provider.dart';
 import 'notes_provider.dart';
 import 'settings_provider.dart';
+
+final ocrRepositoryProvider = Provider<OcrRepository>(
+  (ref) => MethodChannelOcrRepository(),
+);
 
 final clientActionIdempotencyStoreProvider =
     Provider<ClientActionIdempotencyStore>(
@@ -569,6 +576,100 @@ class ChatNotifier extends Notifier<ChatState> {
       event: approval.event,
       outcome: outcome,
       originalPrompt: approval.originalPrompt,
+    );
+  }
+
+  /// M4d：100% 离线截图 OCR 识别并弹出可编辑确认卡（严禁触发任何网络请求）。
+  Future<void> importScreenshotForOcr() async {
+    if (state.isBusy || _isSending) return;
+    final sw = Stopwatch()..start();
+    try {
+      final ocr = await ref.read(ocrRepositoryProvider).pickAndRecognizeText();
+      sw.stop();
+      if (ocr.cancelled) return;
+
+      final draft = OcrScheduleParser.parse(
+        ocr.text,
+        confidence: ocr.confidence,
+      );
+      final assistantId = _nextMessageId('assistant');
+      final msg = ChatMessage(
+        id: assistantId,
+        role: ChatRole.assistant,
+        text: '',
+        source: 'local',
+        latencyMs: sw.elapsedMilliseconds,
+        routeReason: '离线 Vision OCR · 原图不出端',
+        screenshotDraft: draft,
+      );
+      state = state.copyWith(
+        messages: [...state.messages, msg],
+        connectionState: ChatConnectionState.idle,
+        clearError: true,
+      );
+    } on NativeActionException catch (e) {
+      final assistantId = _nextMessageId('assistant');
+      state = state.copyWith(
+        messages: [
+          ...state.messages,
+          ChatMessage(
+            id: assistantId,
+            role: ChatRole.assistant,
+            text: e.message,
+            source: 'local',
+          ),
+        ],
+      );
+    }
+  }
+
+  void updateScreenshotDraft(
+    String messageId, {
+    String? title,
+    String? location,
+  }) {
+    _updateMessage(messageId, (msg) {
+      final draft = msg.screenshotDraft;
+      if (draft == null) return msg;
+      return msg.copyWith(
+        screenshotDraft: draft.copyWith(title: title, location: location),
+      );
+    });
+  }
+
+  Future<void> saveScreenshotDraftToCalendar(String messageId) async {
+    final target = state.messages.where((m) => m.id == messageId).firstOrNull;
+    final draft = target?.screenshotDraft;
+    if (draft == null || draft.isCalendarSaved) return;
+    final created = await ref.read(calendarProvider.notifier).createEvent(
+      draft.toCalendarDraft(),
+      idempotencyKey: 'ocr_cal_$messageId',
+    );
+    if (created != null) {
+      _updateMessage(
+        messageId,
+        (msg) => msg.copyWith(
+          screenshotDraft: draft.copyWith(isCalendarSaved: true),
+        ),
+      );
+    }
+  }
+
+  Future<void> saveScreenshotDraftToNote(String messageId) async {
+    final target = state.messages.where((m) => m.id == messageId).firstOrNull;
+    final draft = target?.screenshotDraft;
+    if (draft == null || draft.isNoteSaved) return;
+    final content = draft.noteContent ?? draft.rawText;
+    if (content.trim().isEmpty) return;
+    await ref.read(notesProvider.notifier).addNote(
+      content: content.trim(),
+      tags: const ['截图OCR'],
+    );
+    _updateMessage(
+      messageId,
+      (msg) => msg.copyWith(
+        screenshotDraft: draft.copyWith(isNoteSaved: true),
+      ),
     );
   }
 

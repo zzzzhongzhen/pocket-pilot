@@ -1,15 +1,20 @@
 import EventKit
 import Flutter
+import PhotosUI
 import UIKit
+import Vision
 
 /// M4 原生行动力插件：
 /// - M4a：iOS EventKit 日历权限管理与 CRUD（串行后台队列，回包统一切回主线程）
-/// - M4d（预留扩展）：PHPicker + Apple Vision 100% 离线截图 OCR
-final class NativeActionPlugin: NSObject, FlutterPlugin {
+/// - M4d：PHPicker 隐私单图选择 + Apple Vision 100% 离线中英文 OCR（原图字节永不出原生作用域）
+final class NativeActionPlugin: NSObject, FlutterPlugin, PHPickerViewControllerDelegate {
   private static let channelName = "com.pocketpilot/native_actions"
 
   private let eventStore = EKEventStore()
   private let calendarQueue = DispatchQueue(label: "com.pocketpilot.calendar", qos: .userInitiated)
+  private let ocrQueue = DispatchQueue(label: "com.pocketpilot.ocr", qos: .userInitiated)
+  private var pendingOcrResult: FlutterResult?
+  private var pendingOcrLanguages: [String] = ["zh-Hans", "zh-Hant", "en-US"]
 
   static func register(with registrar: FlutterPluginRegistrar) {
     let channel = FlutterMethodChannel(
@@ -42,6 +47,9 @@ final class NativeActionPlugin: NSObject, FlutterPlugin {
 
     case "deleteCalendarEvent":
       handleDeleteEvent(call: call, result: result)
+
+    case "pickAndRecognizeText":
+      handlePickAndRecognizeText(call: call, result: result)
 
     default:
       result(FlutterMethodNotImplemented)
@@ -348,5 +356,167 @@ final class NativeActionPlugin: NSObject, FlutterPlugin {
       dict["notes"] = notes
     }
     return dict
+  }
+
+  // MARK: - M4d Offline Screenshot OCR (PHPicker + Vision)
+
+  private func handlePickAndRecognizeText(call: FlutterMethodCall, result: @escaping FlutterResult) {
+    if pendingOcrResult != nil {
+      result(FlutterError(code: "BUSY", message: "已有截图识别正在进行中", details: nil))
+      return
+    }
+    if let args = call.arguments as? [String: Any],
+       let langs = args["languages"] as? [String],
+       !langs.isEmpty {
+      pendingOcrLanguages = langs
+    } else {
+      pendingOcrLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+    }
+
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self else { return }
+      guard let presenter = self.topViewController() else {
+        result(FlutterError(code: "INTERNAL_ERROR", message: "无法找到当前视图控制器打开相册", details: nil))
+        return
+      }
+
+      var config = PHPickerConfiguration()
+      config.selectionLimit = 1
+      config.filter = .images
+
+      let picker = PHPickerViewController(configuration: config)
+      picker.delegate = self
+      self.pendingOcrResult = result
+      presenter.present(picker, animated: true)
+    }
+  }
+
+  func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+    picker.dismiss(animated: true)
+    guard let callback = pendingOcrResult else { return }
+    pendingOcrResult = nil
+
+    guard let first = results.first else {
+      callback([
+        "cancelled": true,
+        "text": "",
+        "lineCount": 0,
+        "confidence": 0.0,
+      ])
+      return
+    }
+
+    let provider = first.itemProvider
+    guard provider.canLoadObject(ofClass: UIImage.self) else {
+      callback(FlutterError(code: "OCR_FAILED", message: "所选项目不是可识别的图片", details: nil))
+      return
+    }
+
+    let languages = pendingOcrLanguages
+    provider.loadObject(ofClass: UIImage.self) { [weak self] object, error in
+      guard let self = self else { return }
+      if let error = error {
+        DispatchQueue.main.async {
+          callback(
+            FlutterError(
+              code: "OCR_FAILED",
+              message: "读取图片失败：\(error.localizedDescription)",
+              details: nil
+            )
+          )
+        }
+        return
+      }
+      guard let image = object as? UIImage, let cgImage = image.cgImage else {
+        DispatchQueue.main.async {
+          callback(FlutterError(code: "OCR_FAILED", message: "图片解码失败", details: nil))
+        }
+        return
+      }
+
+      self.ocrQueue.async {
+        self.recognizeText(cgImage: cgImage, languages: languages, completion: callback)
+      }
+    }
+  }
+
+  private func recognizeText(
+    cgImage: CGImage,
+    languages: [String],
+    completion: @escaping FlutterResult
+  ) {
+    let request = VNRecognizeTextRequest { req, error in
+      if let error = error {
+        DispatchQueue.main.async {
+          completion(
+            FlutterError(
+              code: "OCR_FAILED",
+              message: "离线 OCR 识别失败：\(error.localizedDescription)",
+              details: nil
+            )
+          )
+        }
+        return
+      }
+
+      let observations = (req.results as? [VNRecognizedTextObservation]) ?? []
+      // 按屏幕坐标从上到下（y 降序）、同行从左到右（x 升序）排序
+      let sorted = observations.sorted { lhs, rhs in
+        if abs(lhs.boundingBox.origin.y - rhs.boundingBox.origin.y) > 0.02 {
+          return lhs.boundingBox.origin.y > rhs.boundingBox.origin.y
+        }
+        return lhs.boundingBox.origin.x < rhs.boundingBox.origin.x
+      }
+
+      var lines: [String] = []
+      var confidenceSum: Float = 0
+      for obs in sorted {
+        if let candidate = obs.topCandidates(1).first {
+          let trimmed = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
+          if !trimmed.isEmpty {
+            lines.append(trimmed)
+            confidenceSum += candidate.confidence
+          }
+        }
+      }
+
+      let avgConfidence = lines.isEmpty ? 0.0 : Double(confidenceSum / Float(lines.count))
+      DispatchQueue.main.async {
+        completion([
+          "cancelled": false,
+          "text": lines.joined(separator: "\n"),
+          "lineCount": lines.count,
+          "confidence": avgConfidence,
+        ])
+      }
+    }
+    request.recognitionLevel = .accurate
+    request.recognitionLanguages = languages
+    request.usesLanguageCorrection = true
+
+    let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+    do {
+      try handler.perform([request])
+    } catch {
+      DispatchQueue.main.async {
+        completion(
+          FlutterError(
+            code: "OCR_FAILED",
+            message: "Vision 引擎执行异常：\(error.localizedDescription)",
+            details: nil
+          )
+        )
+      }
+    }
+  }
+
+  private func topViewController() -> UIViewController? {
+    let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+    let root = scenes.flatMap { $0.windows }.first(where: { $0.isKeyWindow })?.rootViewController
+    var current = root
+    while let presented = current?.presentedViewController {
+      current = presented
+    }
+    return current
   }
 }
