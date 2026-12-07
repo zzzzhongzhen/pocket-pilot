@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -7,6 +8,8 @@ import '../models/local_model_info.dart';
 import '../providers/calendar_provider.dart';
 import '../providers/settings_provider.dart';
 import '../providers/speech_provider.dart';
+import '../services/local_llm_chat_engine.dart';
+import '../services/local_quality_benchmark.dart';
 import '../services/speech_repository.dart';
 
 class SettingsPage extends ConsumerWidget {
@@ -101,6 +104,10 @@ class SettingsPage extends ConsumerWidget {
               onCancel: () => notifier.cancelDownload(spec.id),
               onDelete: () => notifier.deleteModel(spec.id),
             ),
+          const SizedBox(height: 16),
+          Text('端侧质量诊断', style: theme.textTheme.titleMedium),
+          const SizedBox(height: 8),
+          const _LocalQualityBenchmarkCard(),
           const SizedBox(height: 16),
           Text('系统权限检查', style: theme.textTheme.titleMedium),
           const SizedBox(height: 8),
@@ -337,6 +344,179 @@ class _ModelCard extends StatelessWidget {
               ],
             ],
           ),
+        ),
+      ),
+    );
+  }
+}
+
+
+/// M5b/M5d · 真机端侧质量基准自检卡片（离线跑 6 题代表用例并支持一键导出标准评测 JSON）。
+class _LocalQualityBenchmarkCard extends ConsumerStatefulWidget {
+  const _LocalQualityBenchmarkCard();
+
+  @override
+  ConsumerState<_LocalQualityBenchmarkCard> createState() =>
+      _LocalQualityBenchmarkCardState();
+}
+
+class _LocalQualityBenchmarkCardState
+    extends ConsumerState<_LocalQualityBenchmarkCard> {
+  bool _isRunning = false;
+  int _completed = 0;
+  LocalBenchmarkReport? _report;
+  String? _error;
+
+  Future<void> _runBenchmark() async {
+    final active = ref.read(settingsProvider).activeModel;
+    if (active == null || active.status != ModelDownloadStatus.ready) {
+      setState(() {
+        _error = '请先下载上方任意一档离线 GGUF 模型后再运行端侧自检。';
+      });
+      return;
+    }
+
+    setState(() {
+      _isRunning = true;
+      _completed = 0;
+      _error = null;
+      _report = null;
+    });
+
+    try {
+      final engine = LocalLlmChatEngine(
+        bridge: ref.read(localLlmBridgeProvider),
+        activeModelResolver: () => ref.read(settingsProvider).activeModel,
+      );
+      final runner = LocalQualityBenchmarkRunner(engine: engine);
+      final report = await runner.run(
+        runLabel: '${active.spec.id}-m5-iphone',
+        onProgress: (done, _) {
+          if (mounted) {
+            setState(() => _completed = done);
+          }
+        },
+      );
+      if (mounted) {
+        setState(() {
+          _report = report;
+          _isRunning = false;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _error = '自检执行异常：$e';
+          _isRunning = false;
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final total = LocalQualityBenchmarkRunner.cases.length;
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.speed_rounded, size: 18, color: colors.primary),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '端侧质量基准自检（6 题离线实测）',
+                    style: theme.textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                FilledButton.tonal(
+                  onPressed: _isRunning ? null : _runBenchmark,
+                  child: Text(_isRunning ? '$_completed/$total' : '一键自检'),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              '在手机本地依次验证备忘 JSON 合规率、防误触发、RAG 忠实度、多轮上下文、零幻觉与生成速度，并可复制 JSON 供 Python LLM-as-a-Judge 深度评分。',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: colors.onSurfaceVariant,
+              ),
+            ),
+            if (_isRunning) ...[
+              const SizedBox(height: 10),
+              LinearProgressIndicator(value: _completed / total),
+            ],
+            if (_error != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                _error!,
+                style: theme.textTheme.bodySmall?.copyWith(color: colors.error),
+              ),
+            ],
+            if (_report != null) ...[
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  Chip(
+                    label: Text(
+                      '通过 ${_report!.passCount}/$total',
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  Chip(
+                    label: Text(
+                      'TTFT ${_report!.avgTtftMs.toStringAsFixed(0)} ms',
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  Chip(
+                    label: Text(
+                      '${_report!.avgTokensPerSecond.toStringAsFixed(1)} tok/s',
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  Chip(
+                    label: Text(
+                      '乱码 ${_report!.garbledCount} · 复读 ${_report!.degenerateCount}',
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                    visualDensity: VisualDensity.compact,
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Align(
+                alignment: Alignment.centerRight,
+                child: TextButton.icon(
+                  onPressed: () {
+                    Clipboard.setData(
+                      ClipboardData(text: _report!.toExportJson()),
+                    );
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text('已复制端侧评测 JSON，可直接传给 eval.run_llm_eval 打分'),
+                      ),
+                    );
+                  },
+                  icon: const Icon(Icons.copy_rounded, size: 16),
+                  label: const Text('复制评测 JSON'),
+                ),
+              ),
+            ],
+          ],
         ),
       ),
     );

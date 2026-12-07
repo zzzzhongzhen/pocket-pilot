@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -8,6 +9,7 @@ import '../providers/settings_provider.dart';
 import '../providers/speech_provider.dart';
 import '../services/morning_brief_analyzer.dart';
 import '../services/ocr_schedule_parser.dart';
+import '../widgets/markdown_message_text.dart';
 import 'notes_page.dart';
 import 'settings_page.dart';
 
@@ -21,12 +23,131 @@ class HomeChatPage extends ConsumerStatefulWidget {
 class _HomeChatPageState extends ConsumerState<HomeChatPage> {
   final TextEditingController _textController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
+  final FocusNode _inputFocusNode = FocusNode();
 
   @override
   void dispose() {
     _textController.dispose();
     _scrollController.dispose();
+    _inputFocusNode.dispose();
     super.dispose();
+  }
+
+  void _showModeSwitcher(InferenceMode currentMode) {
+    final notifier = ref.read(settingsProvider.notifier);
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (sheetCtx) {
+        final theme = Theme.of(sheetCtx);
+        final colors = theme.colorScheme;
+        final items = [
+          (
+            mode: InferenceMode.auto,
+            icon: Icons.auto_awesome_rounded,
+            title: '智能自动路由',
+            subtitle: '隐私强锁手机本地，复杂跨步规划自动交由云端',
+          ),
+          (
+            mode: InferenceMode.cloudFirst,
+            icon: Icons.cloud_outlined,
+            title: '优先云端',
+            subtitle: '全程走云端大模型与工具调用，支持弱网断线续传',
+          ),
+          (
+            mode: InferenceMode.localOnly,
+            icon: Icons.shield_outlined,
+            title: '仅本地隐私模式',
+            subtitle: '纯离线运行本地 GGUF + 本地 RAG，零数据出端',
+          ),
+        ];
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '切换推理模式',
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                for (final item in items) ...[
+                  InkWell(
+                    borderRadius: BorderRadius.circular(14),
+                    onTap: () {
+                      notifier.setInferenceMode(item.mode);
+                      Navigator.of(sheetCtx).pop();
+                    },
+                    child: Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 12,
+                      ),
+                      margin: const EdgeInsets.only(bottom: 8),
+                      decoration: BoxDecoration(
+                        color: currentMode == item.mode
+                            ? colors.primaryContainer.withValues(alpha: 0.55)
+                            : colors.surfaceContainerLow,
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(
+                          color: currentMode == item.mode
+                              ? colors.primary
+                              : colors.outlineVariant,
+                          width: currentMode == item.mode ? 1.4 : 1,
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            item.icon,
+                            size: 20,
+                            color: currentMode == item.mode
+                                ? colors.primary
+                                : colors.onSurfaceVariant,
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  item.title,
+                                  style: theme.textTheme.titleSmall?.copyWith(
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  item.subtitle,
+                                  style: theme.textTheme.bodySmall?.copyWith(
+                                    color: colors.onSurfaceVariant,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          if (currentMode == item.mode)
+                            Icon(
+                              Icons.check_circle_rounded,
+                              size: 20,
+                              color: colors.primary,
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        );
+      },
+    );
   }
 
   void _scrollToBottom() {
@@ -91,46 +212,58 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage> {
 
     return Scaffold(
       appBar: AppBar(
-        title: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+        titleSpacing: 14,
+        title: Row(
+          mainAxisSize: MainAxisSize.min,
           children: [
-            const Text('PocketPilot'),
-            Text(
-              switch (mode) {
-                InferenceMode.auto => '智能端云协同模式',
-                InferenceMode.localOnly => '仅本地隐私模式',
-                InferenceMode.cloudFirst => '云端协同模式',
-              },
-              style: theme.textTheme.labelSmall?.copyWith(
-                color: theme.colorScheme.onSurfaceVariant,
+            Flexible(
+              child: Text(
+                'PocketPilot',
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.titleMedium?.copyWith(
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: -0.3,
+                ),
               ),
+            ),
+            const SizedBox(width: 8),
+            _ModeSwitcherPill(
+              key: const Key('mode_switcher_pill'),
+              mode: mode,
+              onTap: () => _showModeSwitcher(mode),
             ),
           ],
         ),
         actions: [
-          _StatusChip(connectionState: chatState.connectionState),
+          if (chatState.connectionState != ChatConnectionState.idle)
+            _StatusChip(connectionState: chatState.connectionState),
           IconButton(
             tooltip: '今日简报',
-            icon: const Icon(Icons.wb_sunny_outlined),
+            visualDensity: VisualDensity.compact,
+            icon: const Icon(Icons.wb_sunny_outlined, size: 21),
             onPressed: chatState.isBusy
                 ? null
                 : () => ref.read(chatProvider.notifier).generateMorningBrief(),
           ),
           IconButton(
             tooltip: '日程与记忆',
-            icon: const Icon(Icons.calendar_month_outlined),
+            visualDensity: VisualDensity.compact,
+            icon: const Icon(Icons.calendar_month_outlined, size: 21),
             onPressed: openNotes,
           ),
           IconButton(
             tooltip: '设置',
-            icon: const Icon(Icons.tune_rounded),
+            visualDensity: VisualDensity.compact,
+            icon: const Icon(Icons.tune_rounded, size: 21),
             onPressed: openSettings,
           ),
           IconButton(
             tooltip: '新建对话',
-            icon: const Icon(Icons.add_comment_outlined),
+            visualDensity: VisualDensity.compact,
+            icon: const Icon(Icons.add_comment_outlined, size: 20),
             onPressed: () => ref.read(chatProvider.notifier).startNewThread(),
           ),
+          const SizedBox(width: 4),
         ],
       ),
       body: SafeArea(
@@ -144,23 +277,37 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage> {
               ),
             Expanded(
               child: chatState.messages.isEmpty
-                  ? Center(
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 24),
-                        child: Text(
-                          '试试问我：“今天几号？深圳天气怎么样？”',
-                          style: theme.textTheme.bodyLarge?.copyWith(
-                            color: theme.colorScheme.onSurfaceVariant,
+                  ? _WelcomeEmptyView(
+                      mode: mode,
+                      isBusy: chatState.isBusy,
+                      onMorningBrief: () => ref
+                          .read(chatProvider.notifier)
+                          .generateMorningBrief(),
+                      onVoiceNote: () => ref
+                          .read(speechProvider.notifier)
+                          .toggleListening(
+                            requireOnDeviceOnly:
+                                mode == InferenceMode.localOnly,
                           ),
-                          textAlign: TextAlign.center,
-                        ),
-                      ),
+                      onScreenshotOcr: () => ref
+                          .read(chatProvider.notifier)
+                          .importScreenshotForOcr(),
+                      onQuickMemo: () {
+                        const prefix = '帮我记一下：';
+                        _textController.value = const TextEditingValue(
+                          text: prefix,
+                          selection: TextSelection.collapsed(
+                            offset: prefix.length,
+                          ),
+                        );
+                        _inputFocusNode.requestFocus();
+                      },
                     )
                   : ListView.builder(
                       controller: _scrollController,
                       keyboardDismissBehavior:
                           ScrollViewKeyboardDismissBehavior.onDrag,
-                      padding: const EdgeInsets.fromLTRB(12, 12, 12, 20),
+                      padding: const EdgeInsets.fromLTRB(14, 12, 14, 20),
                       itemCount: chatState.messages.length,
                       itemBuilder: (context, index) {
                         final msg = chatState.messages[index];
@@ -196,7 +343,6 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage> {
                       },
                     ),
             ),
-            const Divider(height: 1),
             if (speechState.isListening)
               _SpeechListeningBar(
                 partialText: speechState.partialText,
@@ -214,64 +360,111 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage> {
                 onDismiss: () => ref.read(speechProvider.notifier).clearError(),
               ),
             Padding(
-              padding: const EdgeInsets.fromLTRB(12, 8, 12, 10),
-              child: Row(
-                children: [
-                  IconButton(
-                    tooltip: '离线截图识别',
-                    icon: const Icon(Icons.image_outlined),
-                    onPressed: chatState.isBusy
-                        ? null
-                        : () => ref
-                              .read(chatProvider.notifier)
-                              .importScreenshotForOcr(),
+              padding: const EdgeInsets.fromLTRB(12, 6, 12, 10),
+              child: Container(
+                padding: const EdgeInsets.fromLTRB(4, 4, 6, 4),
+                decoration: BoxDecoration(
+                  color: theme.colorScheme.surface,
+                  borderRadius: BorderRadius.circular(24),
+                  border: Border.all(
+                    color: speechState.isListening
+                        ? theme.colorScheme.primary
+                        : theme.colorScheme.outlineVariant,
+                    width: speechState.isListening ? 1.4 : 1,
                   ),
-                  IconButton(
-                    tooltip: speechState.isListening ? '停止听写' : '语音输入',
-                    icon: Icon(
-                      speechState.isListening
-                          ? Icons.mic_rounded
-                          : Icons.mic_none_rounded,
-                      color: speechState.isListening
-                          ? theme.colorScheme.error
-                          : null,
+                ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    IconButton(
+                      tooltip: '离线截图识别',
+                      visualDensity: VisualDensity.compact,
+                      icon: Icon(
+                        Icons.image_outlined,
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                      onPressed: chatState.isBusy
+                          ? null
+                          : () => ref
+                                .read(chatProvider.notifier)
+                                .importScreenshotForOcr(),
                     ),
-                    onPressed: chatState.isBusy
-                        ? null
-                        : () => ref
-                              .read(speechProvider.notifier)
-                              .toggleListening(
-                                requireOnDeviceOnly:
-                                    mode == InferenceMode.localOnly,
-                              ),
-                  ),
-                  Expanded(
-                    child: TextField(
-                      controller: _textController,
-                      enabled: !chatState.isBusy,
-                      textInputAction: TextInputAction.send,
-                      onSubmitted: (_) => _onSend(),
-                      decoration: const InputDecoration(
-                        hintText: '说点什么，或安排今天的行程...',
-                        border: OutlineInputBorder(),
-                        isDense: true,
+                    IconButton(
+                      tooltip: speechState.isListening ? '停止听写' : '语音输入',
+                      visualDensity: VisualDensity.compact,
+                      icon: Icon(
+                        speechState.isListening
+                            ? Icons.mic_rounded
+                            : Icons.mic_none_rounded,
+                        color: speechState.isListening
+                            ? theme.colorScheme.error
+                            : theme.colorScheme.onSurfaceVariant,
+                      ),
+                      onPressed: chatState.isBusy
+                          ? null
+                          : () => ref
+                                .read(speechProvider.notifier)
+                                .toggleListening(
+                                  requireOnDeviceOnly:
+                                      mode == InferenceMode.localOnly,
+                                ),
+                    ),
+                    Expanded(
+                      child: TextField(
+                        controller: _textController,
+                        focusNode: _inputFocusNode,
+                        enabled: !chatState.isBusy,
+                        minLines: 1,
+                        maxLines: 4,
+                        textInputAction: TextInputAction.send,
+                        onSubmitted: (_) => _onSend(),
+                        decoration: const InputDecoration(
+                          hintText: '说点什么，或安排今天的行程…',
+                          border: InputBorder.none,
+                          enabledBorder: InputBorder.none,
+                          focusedBorder: InputBorder.none,
+                          filled: false,
+                          isDense: true,
+                          contentPadding: EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 10,
+                          ),
+                        ),
                       ),
                     ),
-                  ),
-                  const SizedBox(width: 8),
-                  if (chatState.isBusy)
-                    FilledButton.tonalIcon(
-                      onPressed: () => ref.read(chatProvider.notifier).stop(),
-                      icon: const Icon(Icons.stop_circle_outlined),
-                      label: const Text('停止'),
-                    )
-                  else
-                    FilledButton.icon(
-                      onPressed: _onSend,
-                      icon: const Icon(Icons.send_rounded),
-                      label: const Text('发送'),
-                    ),
-                ],
+                    const SizedBox(width: 4),
+                    if (chatState.isBusy)
+                      FilledButton.tonalIcon(
+                        onPressed: () => ref.read(chatProvider.notifier).stop(),
+                        style: FilledButton.styleFrom(
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(20),
+                          ),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 8,
+                          ),
+                        ),
+                        icon: const Icon(Icons.stop_circle_outlined, size: 18),
+                        label: const Text('停止'),
+                      )
+                    else
+                      FilledButton.icon(
+                        onPressed: _onSend,
+                        style: FilledButton.styleFrom(
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(20),
+                          ),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 8,
+                          ),
+                        ),
+                        icon: const Icon(Icons.arrow_upward_rounded, size: 17),
+                        label: const Text('发送'),
+                      ),
+                  ],
+                ),
               ),
             ),
           ],
@@ -370,30 +563,66 @@ class _MessageBubble extends StatelessWidget {
       alignment: isUser ? Alignment.centerRight : Alignment.centerLeft,
       child: Container(
         constraints: BoxConstraints(
-          maxWidth: MediaQuery.sizeOf(context).width * 0.84,
+          maxWidth: MediaQuery.sizeOf(context).width * 0.86,
         ),
         margin: const EdgeInsets.symmetric(vertical: 6),
-        padding: const EdgeInsets.all(12),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
         decoration: BoxDecoration(
-          color: isUser ? colors.primaryContainer : colors.surfaceContainerHighest,
-          borderRadius: BorderRadius.circular(14),
+          color: isUser ? colors.primary : colors.surface,
+          borderRadius: isUser
+              ? const BorderRadius.only(
+                  topLeft: Radius.circular(18),
+                  topRight: Radius.circular(18),
+                  bottomLeft: Radius.circular(18),
+                  bottomRight: Radius.circular(4),
+                )
+              : const BorderRadius.only(
+                  topLeft: Radius.circular(18),
+                  topRight: Radius.circular(18),
+                  bottomLeft: Radius.circular(4),
+                  bottomRight: Radius.circular(18),
+                ),
+          border: isUser ? null : Border.all(color: colors.outlineVariant),
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             for (final tool in message.toolCalls) _ToolCallTile(record: tool),
             if (message.text.isNotEmpty)
-              SelectableText(
-                message.text,
-                style: TextStyle(
-                  color: isUser ? colors.onPrimaryContainer : colors.onSurface,
-                  height: 1.45,
-                ),
-              )
+              isUser
+                  ? SelectableText(
+                      message.text,
+                      style: TextStyle(
+                        color: colors.onPrimary,
+                        fontSize: 14.5,
+                        height: 1.48,
+                      ),
+                    )
+                  : MarkdownMessageText(
+                      data: message.text,
+                      textColor: colors.onSurface,
+                    )
             else if (message.isStreaming)
-              Text(
-                '正在思考...',
-                style: TextStyle(color: colors.onSurfaceVariant, fontSize: 13),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: colors.primary,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    '正在思考...',
+                    style: TextStyle(
+                      color: colors.onSurfaceVariant,
+                      fontSize: 13,
+                    ),
+                  ),
+                ],
               ),
             if (!isUser && message.needsModelDownload)
               Padding(
@@ -466,15 +695,44 @@ class _MessageBubble extends StatelessWidget {
                 (message.source != null ||
                     message.isStopped ||
                     message.routeReason != null ||
-                    message.recalledMemories.isNotEmpty))
+                    message.recalledMemories.isNotEmpty ||
+                    (!message.isStreaming && message.text.isNotEmpty)))
               Padding(
-                padding: const EdgeInsets.only(top: 6),
-                child: Text(
-                  _buildFooterText(message),
-                  style: TextStyle(
-                    fontSize: 11,
-                    color: colors.onSurfaceVariant,
-                  ),
+                padding: const EdgeInsets.only(top: 8),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    Expanded(
+                      child: Text(
+                        _buildFooterText(message),
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: colors.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                    if (!message.isStreaming && message.text.isNotEmpty)
+                      InkWell(
+                        borderRadius: BorderRadius.circular(6),
+                        onTap: () {
+                          Clipboard.setData(ClipboardData(text: message.text));
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(
+                              content: Text('已复制到剪贴板'),
+                              duration: Duration(seconds: 1),
+                            ),
+                          );
+                        },
+                        child: Padding(
+                          padding: const EdgeInsets.all(4),
+                          child: Icon(
+                            Icons.copy_rounded,
+                            size: 14,
+                            color: colors.onSurfaceVariant,
+                          ),
+                        ),
+                      ),
+                  ],
                 ),
               ),
           ],
@@ -493,6 +751,9 @@ class _MessageBubble extends StatelessWidget {
     if (msg.latencyMs != null && msg.latencyMs! > 0) {
       final sec = (msg.latencyMs! / 1000).toStringAsFixed(1);
       parts.add('${sec}s');
+    }
+    if (msg.tokensPerSecond != null && msg.tokensPerSecond! > 0) {
+      parts.add('${msg.tokensPerSecond!.toStringAsFixed(1)} tok/s');
     }
     if (msg.recalledMemories.isNotEmpty) {
       parts.add('引用 ${msg.recalledMemories.length} 条本地记忆');
@@ -1210,6 +1471,249 @@ class _SpeechErrorBanner extends StatelessWidget {
             onPressed: onDismiss,
           ),
         ],
+      ),
+    );
+  }
+}
+
+
+/// M5d · 顶部可点击模式快切胶囊。
+class _ModeSwitcherPill extends StatelessWidget {
+  const _ModeSwitcherPill({
+    super.key,
+    required this.mode,
+    required this.onTap,
+  });
+
+  final InferenceMode mode;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final (icon, label) = switch (mode) {
+      InferenceMode.auto => (Icons.auto_awesome_rounded, '智能协同'),
+      InferenceMode.localOnly => (Icons.shield_outlined, '纯本地'),
+      InferenceMode.cloudFirst => (Icons.cloud_outlined, '云端优先'),
+    };
+    return InkWell(
+      borderRadius: BorderRadius.circular(999),
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+        decoration: BoxDecoration(
+          color: colors.primaryContainer.withValues(alpha: 0.55),
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(
+            color: colors.primary.withValues(alpha: 0.25),
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 13, color: colors.primary),
+            const SizedBox(width: 4),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+                color: colors.primary,
+              ),
+            ),
+            Icon(Icons.keyboard_arrow_down_rounded, size: 14, color: colors.primary),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// M5d · 主对话页空状态欢迎面板 + 2x2 快捷场景卡片。
+class _WelcomeEmptyView extends StatelessWidget {
+  const _WelcomeEmptyView({
+    required this.mode,
+    required this.isBusy,
+    required this.onMorningBrief,
+    required this.onVoiceNote,
+    required this.onScreenshotOcr,
+    required this.onQuickMemo,
+  });
+
+  final InferenceMode mode;
+  final bool isBusy;
+  final VoidCallback onMorningBrief;
+  final VoidCallback onVoiceNote;
+  final VoidCallback onScreenshotOcr;
+  final VoidCallback onQuickMemo;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+
+    return Center(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 440),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 56,
+                height: 56,
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: [
+                      colors.primary,
+                      colors.primary.withValues(alpha: 0.72),
+                    ],
+                  ),
+                  borderRadius: BorderRadius.circular(18),
+                ),
+                child: Icon(
+                  Icons.auto_awesome_rounded,
+                  size: 28,
+                  color: colors.onPrimary,
+                ),
+              ),
+              const SizedBox(height: 14),
+              Text(
+                '你好，我是 PocketPilot',
+                style: theme.textTheme.titleLarge?.copyWith(
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: -0.3,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                switch (mode) {
+                  InferenceMode.auto => '隐私事务本机秒办，复杂行程自动端云协同',
+                  InferenceMode.localOnly => '当前为纯本地隐私模式 · 离线模型与 RAG 数据不出端',
+                  InferenceMode.cloudFirst => '云端深度规划已就绪 · 支持工具调用与日历协同',
+                },
+                textAlign: TextAlign.center,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: colors.onSurfaceVariant,
+                  height: 1.4,
+                ),
+              ),
+              const SizedBox(height: 22),
+              Row(
+                children: [
+                  Expanded(
+                    child: _QuickActionCard(
+                      icon: Icons.wb_sunny_outlined,
+                      title: '今日晨间简报',
+                      subtitle: '排雷日程冲突与带伞提醒',
+                      onTap: isBusy ? null : onMorningBrief,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: _QuickActionCard(
+                      icon: Icons.mic_none_rounded,
+                      title: '语音记日程',
+                      subtitle: '随口说出安排实时转文字',
+                      onTap: isBusy ? null : onVoiceNote,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(
+                    child: _QuickActionCard(
+                      icon: Icons.image_outlined,
+                      title: '截图析日程',
+                      subtitle: '离线识别并查重落系统日历',
+                      onTap: isBusy ? null : onScreenshotOcr,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: _QuickActionCard(
+                      icon: Icons.lock_outline_rounded,
+                      title: '记一条备忘',
+                      subtitle: '证件密码提示仅存本地库',
+                      onTap: isBusy ? null : onQuickMemo,
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _QuickActionCard extends StatelessWidget {
+  const _QuickActionCard({
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    return Material(
+      color: colors.surface,
+      borderRadius: BorderRadius.circular(16),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(16),
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: colors.outlineVariant),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Container(
+                padding: const EdgeInsets.all(8),
+                decoration: BoxDecoration(
+                  color: colors.primaryContainer.withValues(alpha: 0.55),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Icon(icon, size: 18, color: colors.primary),
+              ),
+              const SizedBox(height: 10),
+              Text(
+                title,
+                style: theme.textTheme.titleSmall?.copyWith(
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 3),
+              Text(
+                subtitle,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  fontSize: 11.5,
+                  color: colors.onSurfaceVariant,
+                  height: 1.35,
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }
