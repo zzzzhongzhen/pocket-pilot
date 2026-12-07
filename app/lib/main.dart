@@ -19,6 +19,14 @@ class PocketPilotApp extends StatelessWidget {
         colorScheme: ColorScheme.fromSeed(seedColor: Colors.indigo),
         useMaterial3: true,
       ),
+      // 全局点击非输入区域自动收起 iOS/Android 软键盘，不拦截按钮事件
+      builder: (context, child) {
+        return GestureDetector(
+          behavior: HitTestBehavior.translucent,
+          onTap: () => FocusManager.instance.primaryFocus?.unfocus(),
+          child: child ?? const SizedBox.shrink(),
+        );
+      },
       home: const HomeChatPage(),
     );
   }

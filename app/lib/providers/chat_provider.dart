@@ -8,6 +8,7 @@ import '../models/chat_event.dart';
 import '../models/chat_message.dart';
 import '../models/local_model_info.dart';
 import '../models/private_note.dart';
+import '../models/user_memory.dart';
 import '../services/brief_weather_client.dart';
 import '../services/chat_engine.dart';
 import '../services/client_action_coordinator.dart';
@@ -15,8 +16,10 @@ import '../services/hybrid_router.dart';
 import '../services/hybrid_router_engine.dart';
 import '../services/local_llm_chat_engine.dart';
 import '../services/morning_brief_analyzer.dart';
+import '../services/ocr_analyzer_client.dart';
 import '../services/ocr_repository.dart';
 import '../services/ocr_schedule_parser.dart';
+import '../services/offline_hybrid_rag.dart';
 import '../services/sse_chat_client.dart';
 import '../storage/local_memory_store.dart';
 import 'calendar_provider.dart';
@@ -31,6 +34,15 @@ final briefWeatherClientProvider = Provider<BriefWeatherClient>(
 final ocrRepositoryProvider = Provider<OcrRepository>(
   (ref) => MethodChannelOcrRepository(),
 );
+
+final ocrSemanticAnalyzerProvider = Provider<OcrSemanticAnalyzer>((ref) {
+  final bridge = ref.watch(localLlmBridgeProvider);
+  final localEngine = LocalLlmChatEngine(
+    bridge: bridge,
+    activeModelResolver: () => ref.read(settingsProvider).activeModel,
+  );
+  return HybridOcrSemanticAnalyzer(localEngine: localEngine);
+});
 
 final clientActionIdempotencyStoreProvider =
     Provider<ClientActionIdempotencyStore>(
@@ -585,8 +597,8 @@ class ChatNotifier extends Notifier<ChatState> {
     );
   }
 
-  /// M4e：一键生成今日晨间简报（确定性撞车 + 带伞规则；无日程严禁编造；离线优雅降级）。
-  Future<void> generateMorningBrief({String city = '深圳'}) async {
+  /// M4e：一键生成今日晨间简报（确定性撞车 + 带伞规则；尊重端云模式与用户居住地记忆；无日程严禁编造）。
+  Future<void> generateMorningBrief({String? city}) async {
     if (state.isBusy || _isSending) return;
     final sw = Stopwatch()..start();
     final now = DateTime.now();
@@ -612,14 +624,40 @@ class ChatNotifier extends Notifier<ChatState> {
       pendingNotesCount = notes.length;
     } catch (_) {}
 
-    final weather = await ref
-        .read(briefWeatherClientProvider)
-        .fetchDailyWeather(city: city);
+    // 优先根据用户长期记忆中的居住地匹配城市，默认深圳
+    var targetCity = city ?? '深圳';
+    if (city == null) {
+      try {
+        final memories = await ref.read(memoryRepositoryProvider).listMemories();
+        for (final m in memories) {
+          for (final supported in const ['北京', '上海', '深圳', '广州', '杭州']) {
+            if (m.content.contains(supported)) {
+              targetCity = supported;
+              break;
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    final mode = ref.read(settingsProvider).inferenceMode;
+    DailyWeatherSnapshot? weather;
+    String? weatherReason;
+    if (mode == InferenceMode.localOnly) {
+      weatherReason = '仅本地隐私模式 · 不联网查天气';
+    } else {
+      final weatherRes = await ref
+          .read(briefWeatherClientProvider)
+          .fetchDailyWeatherResult(city: targetCity);
+      weather = weatherRes.snapshot;
+      weatherReason = weatherRes.failureReason;
+    }
 
     final report = MorningBriefAnalyzer.analyze(
       date: dayStart,
       events: todayEvents,
       weather: weather,
+      weatherUnavailableReason: weatherReason,
       pendingNotesCount: pendingNotesCount,
       calendarGranted: calendarGranted,
     );
@@ -643,27 +681,203 @@ class ChatNotifier extends Notifier<ChatState> {
     );
   }
 
-  /// M4d：100% 离线截图 OCR 识别并弹出可编辑确认卡（严禁触发任何网络请求）。
+  /// M4d+：离线 Vision OCR + 策略 A 端云分级语义理解 + 写前确定性冲突检测与长期记忆召回（原图永不出端）。
   Future<void> importScreenshotForOcr() async {
     if (state.isBusy || _isSending) return;
     final sw = Stopwatch()..start();
     try {
       final ocr = await ref.read(ocrRepositoryProvider).pickAndRecognizeText();
-      sw.stop();
       if (ocr.cancelled) return;
 
-      final draft = OcrScheduleParser.parse(
+      final now = DateTime.now();
+      var draft = OcrScheduleParser.parse(
         ocr.text,
+        now: now,
         confidence: ocr.confidence,
       );
+      final isPrivate = HybridRouter.isPrivacySensitive(ocr.text);
+      final settings = ref.read(settingsProvider);
+      final mode = settings.inferenceMode;
+      final localModelReady =
+          settings.activeModel?.status == ModelDownloadStatus.ready;
+
+      // 1. 检索关联长期记忆（隐私或仅本地模式可召回全部本地记忆；云端仅传非敏感记忆）
+      final recalledMemories = <String>[];
+      try {
+        final includePrivateMem = isPrivate || mode == InferenceMode.localOnly;
+        final mems = await ref
+            .read(memoryRepositoryProvider)
+            .listMemories(includePrivate: includePrivateMem);
+        final corpus = [for (final m in mems) RagDocument.fromMemory(m)];
+        final hits = ref
+            .read(offlineRagServiceProvider)
+            .search(
+              query: ocr.text,
+              corpus: corpus,
+              topK: 3,
+              includePrivate: includePrivateMem,
+            );
+        for (final h in hits) {
+          recalledMemories.add(h.document.content);
+        }
+      } catch (_) {}
+
+      // 2. 拉取目标日期系统日历用于写前冲突检测与脱敏忙碌槽
+      final calRepo = ref.read(calendarRepositoryProvider);
+      var calGranted = false;
+      var dayEvents = <CalendarEventItem>[];
+      try {
+        final perm = await calRepo.getPermissionStatus();
+        calGranted = perm.isGranted;
+        if (calGranted) {
+          final dStart = DateTime(
+            draft.start.year,
+            draft.start.month,
+            draft.start.day,
+          );
+          dayEvents = await calRepo.listEvents(
+            start: dStart,
+            end: dStart.add(const Duration(days: 2)),
+          );
+        }
+      } catch (_) {
+        calGranted = false;
+      }
+
+      // 3. 策略 A 大模型语义理解（残缺乱码跳过云端直接降级手动编辑；隐私/离线 0 网络请求）
+      var analysisSource = 'local_rule';
+      final llmMemoryCandidates = <ExtractedMemory>[];
+      if (!draft.isDegraded) {
+        final busySlots = [
+          for (final e in dayEvents)
+            if (!e.isAllDay) (start: e.start, end: e.end),
+        ];
+        final semantic = await ref
+            .read(ocrSemanticAnalyzerProvider)
+            .analyze(
+              rawOcrText: ocr.text,
+              now: now,
+              mode: mode,
+              localModelReady: localModelReady,
+              memoryContext: recalledMemories,
+              busySlots: busySlots,
+            );
+        if (semantic != null) {
+          analysisSource = semantic.source;
+          llmMemoryCandidates.addAll(semantic.memoryCandidates);
+          draft = draft.copyWith(
+            title: semantic.title,
+            start: semantic.start ?? draft.start,
+            end: semantic.end ?? draft.end,
+            location: (semantic.location != null && semantic.location!.isNotEmpty)
+                ? semantic.location
+                : draft.location,
+            semanticSummary: semantic.summary,
+            aiAdvice: semantic.advice,
+            analysisSource: semantic.source,
+            isDegraded: semantic.start != null ? false : draft.isDegraded,
+            clearDegradedReason: semantic.start != null,
+          );
+          // 若 LLM 修正了日期，重新拉取该日系统日程以精准查撞车
+          if (calGranted && semantic.start != null) {
+            try {
+              final dStart = DateTime(
+                draft.start.year,
+                draft.start.month,
+                draft.start.day,
+              );
+              dayEvents = await calRepo.listEvents(
+                start: dStart,
+                end: dStart.add(const Duration(days: 1)),
+              );
+            } catch (_) {}
+          }
+        }
+      }
+
+      // 4. 固定代码精确判定是否与现有日程撞车（绝不由 LLM 瞎猜）
+      var conflicts = const <CalendarConflict>[];
+      String conflictNote;
+      if (!calGranted) {
+        conflictNote = '未开启日历权限，暂无法自动检查日程冲突';
+      } else {
+        final probe = CalendarEventItem(
+          eventId: '__ocr_draft__',
+          title: draft.title,
+          start: draft.start,
+          end: draft.end,
+        );
+        final allDetected = CalendarConflictDetector.detect([...dayEvents, probe]);
+        conflicts = allDetected.conflicts
+            .where(
+              (c) =>
+                  c.first.eventId == '__ocr_draft__' ||
+                  c.second.eventId == '__ocr_draft__',
+            )
+            .toList();
+        conflictNote = conflicts.isEmpty
+            ? '已核对系统日历：该时段无时间冲突'
+            : '检测到 ${conflicts.length} 处日程时间冲突，建议调整后再写入';
+      }
+
+      // 5. 合并规则抽取与大模型抽取的长期记忆候选
+      final ruleMemories = MemoryExtractor.extract(
+        ocr.text,
+        forcePrivate: isPrivate,
+      );
+      final combinedMemories = <ExtractedMemory>[
+        ...ruleMemories,
+        ...llmMemoryCandidates,
+      ];
+
+      // 兜底写前本地建议（当隐私锁本地且未下载 GGUF 模型或离线时依然给出清晰提示）
+      String? finalAdvice = draft.aiAdvice;
+      if (finalAdvice == null || finalAdvice.isEmpty) {
+        final adviceParts = <String>[];
+        if (conflicts.isNotEmpty) {
+          final firstConflict = conflicts.first;
+          final other = firstConflict.first.eventId == '__ocr_draft__'
+              ? firstConflict.second
+              : firstConflict.first;
+          adviceParts.add(
+            '与已有日程「${other.title}」重叠 ${firstConflict.overlapMinutes} 分钟，建议先协调改期。',
+          );
+        }
+        if (recalledMemories.isNotEmpty) {
+          adviceParts.add('结合你的历史记忆（${recalledMemories.first}），可提前做好对应准备。');
+        }
+        if (isPrivate && !localModelReady) {
+          adviceParts.add('截图含隐私内容已锁在本地（下载端侧 Qwen 模型可开启本地大模型语义解读）。');
+        }
+        if (adviceParts.isNotEmpty) {
+          finalAdvice = adviceParts.join(' ');
+        }
+      }
+
+      draft = draft.copyWith(
+        analysisSource: analysisSource,
+        conflicts: conflicts,
+        conflictCheckNote: conflictNote,
+        recalledMemories: recalledMemories,
+        memoryCandidates: combinedMemories,
+        aiAdvice: finalAdvice,
+      );
+
+      sw.stop();
       final assistantId = _nextMessageId('assistant');
+      final routeLabel = switch (analysisSource) {
+        'cloud_llm' => '离线 Vision OCR · 云端脱敏语义分析',
+        'local_llm' => '离线 Vision OCR · 端侧 Qwen 语义分析',
+        _ => '离线 Vision OCR · 原图不出端',
+      };
       final msg = ChatMessage(
         id: assistantId,
         role: ChatRole.assistant,
         text: '',
-        source: 'local',
+        source: analysisSource == 'cloud_llm' ? 'cloud' : 'local',
         latencyMs: sw.elapsedMilliseconds,
-        routeReason: '离线 Vision OCR · 原图不出端',
+        routeReason: routeLabel,
+        recalledMemories: recalledMemories,
         screenshotDraft: draft,
       );
       state = state.copyWith(
@@ -701,19 +915,99 @@ class ChatNotifier extends Notifier<ChatState> {
     });
   }
 
+  Future<void> openCalendarSystemSettings() async {
+    await ref.read(calendarProvider.notifier).openSystemSettings();
+  }
+
   Future<void> saveScreenshotDraftToCalendar(String messageId) async {
     final target = state.messages.where((m) => m.id == messageId).firstOrNull;
     final draft = target?.screenshotDraft;
     if (draft == null || draft.isCalendarSaved) return;
-    final created = await ref.read(calendarProvider.notifier).createEvent(
-      draft.toCalendarDraft(),
-      idempotencyKey: 'ocr_cal_$messageId',
-    );
-    if (created != null) {
+
+    final calRepo = ref.read(calendarRepositoryProvider);
+    var perm = await calRepo.getPermissionStatus();
+    if (perm == CalendarPermissionStatus.notDetermined) {
+      perm = await calRepo.requestPermission();
+    }
+
+    if (perm == CalendarPermissionStatus.denied ||
+        perm == CalendarPermissionStatus.restricted) {
       _updateMessage(
         messageId,
         (msg) => msg.copyWith(
-          screenshotDraft: draft.copyWith(isCalendarSaved: true),
+          screenshotDraft: draft.copyWith(
+            calendarFeedback: '未开启系统日历权限，无法写入日程，请前往系统设置开启',
+            needsPermissionSettings: true,
+          ),
+        ),
+      );
+      return;
+    }
+
+    if (perm == CalendarPermissionStatus.unsupported) {
+      _updateMessage(
+        messageId,
+        (msg) => msg.copyWith(
+          screenshotDraft: draft.copyWith(
+            calendarFeedback: '当前平台暂不支持写入系统日历（本期仅支持 iOS）',
+            needsPermissionSettings: false,
+          ),
+        ),
+      );
+      return;
+    }
+
+    try {
+      await calRepo.createEvent(
+        draft.toCalendarDraft(),
+        idempotencyKey: 'ocr_cal_$messageId',
+      );
+      unawaited(ref.read(calendarProvider.notifier).refresh());
+
+      // 同步沉淀长期记忆，越用越懂用户
+      var savedMemCount = 0;
+      if (draft.memoryCandidates.isNotEmpty) {
+        final memRepo = ref.read(memoryRepositoryProvider);
+        for (final candidate in draft.memoryCandidates) {
+          try {
+            await memRepo.upsertMemory(candidate);
+            savedMemCount += 1;
+          } catch (_) {}
+        }
+        if (savedMemCount > 0) {
+          unawaited(ref.read(memoryProvider.notifier).loadMemories());
+        }
+      }
+
+      _updateMessage(
+        messageId,
+        (msg) => msg.copyWith(
+          screenshotDraft: draft.copyWith(
+            isCalendarSaved: true,
+            savedMemoriesCount: savedMemCount,
+            clearCalendarFeedback: true,
+            needsPermissionSettings: false,
+          ),
+        ),
+      );
+    } on NativeActionException catch (e) {
+      _updateMessage(
+        messageId,
+        (msg) => msg.copyWith(
+          screenshotDraft: draft.copyWith(
+            calendarFeedback: '写入日历失败：${e.message}',
+            needsPermissionSettings: e.code == 'PERMISSION_DENIED',
+          ),
+        ),
+      );
+    } catch (e) {
+      _updateMessage(
+        messageId,
+        (msg) => msg.copyWith(
+          screenshotDraft: draft.copyWith(
+            calendarFeedback: '写入日历失败：$e',
+            needsPermissionSettings: false,
+          ),
         ),
       );
     }

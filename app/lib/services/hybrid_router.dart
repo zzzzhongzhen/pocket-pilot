@@ -31,16 +31,38 @@ class RouteDecision {
 class HybridRouter {
   const HybridRouter();
 
-  /// 隐私敏感词正则：命中即硬锁端侧（全局单一权威隐私判别源，供 HybridRouter 与 MemoryExtractor 共享）。
+  /// 隐私敏感词正则：命中即硬锁端侧（全局单一权威隐私判别源，供 HybridRouter、MemoryExtractor 与 OCR 分流共享）。
   static final RegExp _privacyPattern = RegExp(
     r'身份证|护照|密码|银行卡|信用卡|卡号|社保卡|医保卡|医保|社保|体检报告|病历|诊断书|'
     r'隐私|私密|保密|不要上传|别上传|别发云端|只在本地|仅存本地|保险箱|抽屉|验证码|'
-    r'门禁|门锁|WiFi密码|wifi密码|家庭住址|我家地址|工资|存款|体检结果|公积金|账号是',
+    r'门禁|门锁|WiFi密码|wifi密码|家庭住址|我家地址|工资|存款|体检结果|公积金|账号是|'
+    r'转账|实付款|应付金额|余额|扣款|工资条|收款方',
     caseSensitive: false,
   );
 
-  /// 统一隐私敏感判别接口（确保路由层与记忆抽取层 100% 同源，杜绝隐私逃逸）。
-  static bool isPrivacySensitive(String text) => _privacyPattern.hasMatch(text);
+  /// 结构化 PII 正则（手机截图常见但未必带“隐私”关键词的敏感号码：手机号、18 位身份证号、16–19 位银行卡号）。
+  static final RegExp _structuredPiiPattern = RegExp(
+    r'(?<!\d)1[3-9]\d{9}(?!\d)|'
+    r'(?<!\d)\d{17}[\dXx](?!\d)|'
+    r'(?<!\d)\d{16,19}(?!\d)|'
+    r'(?:验证码|动态码|校验码)\s*[:：]?\s*\d{4,8}',
+  );
+
+  /// 统一隐私敏感判别接口（关键词 + 结构化 PII 双重扫描，确保路由层、记忆抽取与截图 OCR 100% 同源）。
+  static bool isPrivacySensitive(String text) =>
+      _privacyPattern.hasMatch(text) || _structuredPiiPattern.hasMatch(text);
+
+  /// 非隐私文本外发云端前的兜底脱敏打码（将残留手机号/证件号/银行卡/邮箱替换为占位符）。
+  static String maskPiiForCloud(String text) {
+    return text
+        .replaceAll(RegExp(r'(?<!\d)\d{17}[\dXx](?!\d)'), '[ID]')
+        .replaceAll(RegExp(r'(?<!\d)\d{16,19}(?!\d)'), '[CARD]')
+        .replaceAll(RegExp(r'(?<!\d)1[3-9]\d{9}(?!\d)'), '[PHONE]')
+        .replaceAll(
+          RegExp(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'),
+          '[EMAIL]',
+        );
+  }
 
   /// 实时外部事实与联网工具触发词：需云端调用工具（时间、天气、外部查询）。
   static final RegExp _realtimeCloudPattern = RegExp(

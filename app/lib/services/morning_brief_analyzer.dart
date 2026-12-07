@@ -198,6 +198,7 @@ class MorningBriefReport {
     required this.conflicts,
     required this.tightTransitions,
     required this.weatherAdvisory,
+    this.weatherUnavailableReason,
     required this.pendingNotesCount,
     required this.calendarGranted,
     required this.summaryText,
@@ -208,6 +209,7 @@ class MorningBriefReport {
   final List<CalendarConflict> conflicts;
   final List<TightTransition> tightTransitions;
   final WeatherAdvisory? weatherAdvisory;
+  final String? weatherUnavailableReason;
   final int pendingNotesCount;
   final bool calendarGranted;
   final String summaryText;
@@ -220,6 +222,7 @@ class MorningBriefAnalyzer {
     required DateTime date,
     required List<CalendarEventItem> events,
     required DailyWeatherSnapshot? weather,
+    String? weatherUnavailableReason,
     required int pendingNotesCount,
     bool calendarGranted = true,
   }) {
@@ -227,6 +230,8 @@ class MorningBriefAnalyzer {
       ..sort((a, b) => a.start.compareTo(b.start));
     final detection = CalendarConflictDetector.detect(sorted);
     final advisory = weather != null ? WeatherAdvisoryRule.evaluate(weather) : null;
+    final fallbackWeatherNote =
+        weatherUnavailableReason ?? '离线暂无法获取天气';
 
     final buf = StringBuffer();
     if (!calendarGranted) {
@@ -250,7 +255,7 @@ class MorningBriefAnalyzer {
         '${advisory.needUmbrella ? '出门请备雨具' : '出行天气良好'}。',
       );
     } else {
-      buf.write(' 当前离线暂无法获取天气。');
+      buf.write(' $fallbackWeatherNote。');
     }
 
     if (pendingNotesCount > 0) {
@@ -263,6 +268,7 @@ class MorningBriefAnalyzer {
       conflicts: detection.conflicts,
       tightTransitions: detection.tightTransitions,
       weatherAdvisory: advisory,
+      weatherUnavailableReason: advisory == null ? fallbackWeatherNote : null,
       pendingNotesCount: pendingNotesCount,
       calendarGranted: calendarGranted,
       summaryText: buf.toString().trim(),

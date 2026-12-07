@@ -459,7 +459,13 @@ final class NativeActionPlugin: NSObject, FlutterPlugin, PHPickerViewControllerD
         return
       }
 
-      let observations = (req.results as? [VNRecognizedTextObservation]) ?? []
+      let rawObservations = (req.results as? [VNRecognizedTextObservation]) ?? []
+      // 过滤 iPhone 截图最顶部状态栏（时间/信号/电量 y > 0.94）与底部指示条区域（y < 0.04），避免干扰日程提取
+      let filtered = rawObservations.filter { obs in
+        let midY = obs.boundingBox.origin.y + obs.boundingBox.size.height * 0.5
+        return midY <= 0.94 && midY >= 0.04
+      }
+      let observations = filtered.isEmpty ? rawObservations : filtered
       // 按屏幕坐标从上到下（y 降序）、同行从左到右（x 升序）排序
       let sorted = observations.sorted { lhs, rhs in
         if abs(lhs.boundingBox.origin.y - rhs.boundingBox.origin.y) > 0.02 {

@@ -227,6 +227,7 @@ class _NotesPageState extends ConsumerState<NotesPage>
     }
 
     return ListView.separated(
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
       padding: const EdgeInsets.fromLTRB(12, 12, 12, 80),
       itemCount: calState.events.length,
       separatorBuilder: (_, _) => const SizedBox(height: 8),
@@ -313,6 +314,8 @@ class _NotesPageState extends ConsumerState<NotesPage>
                   ),
                 )
               : ListView.separated(
+                  keyboardDismissBehavior:
+                      ScrollViewKeyboardDismissBehavior.onDrag,
                   padding: const EdgeInsets.fromLTRB(12, 8, 12, 80),
                   itemCount: notesState.notes.length,
                   separatorBuilder: (_, _) => const SizedBox(height: 8),
@@ -400,6 +403,8 @@ class _NotesPageState extends ConsumerState<NotesPage>
                   ),
                 )
               : ListView.separated(
+                  keyboardDismissBehavior:
+                      ScrollViewKeyboardDismissBehavior.onDrag,
                   padding: const EdgeInsets.fromLTRB(12, 8, 12, 80),
                   itemCount: memState.memories.length,
                   separatorBuilder: (_, _) => const SizedBox(height: 8),

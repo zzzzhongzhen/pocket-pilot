@@ -4,14 +4,19 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pocket_pilot/models/calendar_event.dart';
+import 'package:pocket_pilot/models/user_memory.dart';
 import 'package:pocket_pilot/pages/home_chat_page.dart';
 import 'package:pocket_pilot/providers/calendar_provider.dart';
 import 'package:pocket_pilot/providers/chat_provider.dart';
+import 'package:pocket_pilot/providers/memory_provider.dart';
 import 'package:pocket_pilot/providers/notes_provider.dart';
 import 'package:pocket_pilot/services/calendar_repository.dart';
+import 'package:pocket_pilot/services/hybrid_router.dart';
+import 'package:pocket_pilot/services/ocr_analyzer_client.dart';
 import 'package:pocket_pilot/services/ocr_repository.dart';
 import 'package:pocket_pilot/services/ocr_schedule_parser.dart';
 import 'package:pocket_pilot/services/sse_chat_client.dart';
+import 'package:pocket_pilot/storage/local_memory_store.dart';
 import 'package:pocket_pilot/storage/local_notes_store.dart';
 
 void main() {
@@ -157,6 +162,139 @@ void main() {
         expect(saved, hasLength(1));
         expect(saved.single.title, '手动修正后的牙科预约');
         expect(networkCalls, 0);
+      },
+    );
+
+    test('strips iPhone status bar noise and detects structured PII (phone/ID)', () {
+      final parsed = OcrScheduleParser.parse(
+        '11:42\n5G\n中国移动\n明天下午4点在南山书城见小李\n按住 说话',
+        now: DateTime(2026, 12, 7, 11, 42),
+      );
+      expect(parsed.title, isNot(contains('11:42')));
+      expect(parsed.title, isNot(contains('5G')));
+      expect(parsed.start.hour, 16);
+
+      expect(HybridRouter.isPrivacySensitive('联系手机号 13812345678 核对'), isTrue);
+      expect(
+        HybridRouter.maskPiiForCloud('手机号 13812345678 邮箱 a@b.com'),
+        '手机号 [PHONE] 邮箱 [EMAIL]',
+      );
+    });
+
+    testWidgets(
+      'Fix 1: denied calendar permission shows inline guidance and opens system settings',
+      (WidgetTester tester) async {
+        final calRepo = InMemoryCalendarRepository(
+          initialPermission: CalendarPermissionStatus.denied,
+        );
+        final ocrRepo = FakeOcrRepository(
+          nextResult: const OcrResult(
+            cancelled: false,
+            text: '明天下午3点产品讨论会\n带社保卡',
+            lineCount: 2,
+            confidence: 0.9,
+          ),
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              calendarRepositoryProvider.overrideWithValue(calRepo),
+              notesRepositoryProvider.overrideWithValue(InMemoryNotesStore()),
+              memoryRepositoryProvider.overrideWithValue(InMemoryMemoryStore()),
+              ocrRepositoryProvider.overrideWithValue(ocrRepo),
+            ],
+            child: const MaterialApp(home: HomeChatPage()),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byTooltip('离线截图识别'));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('写入日历'));
+        await tester.pumpAndSettle();
+
+        expect(find.textContaining('未开启系统日历权限'), findsOneWidget);
+        expect(find.text('前往系统设置'), findsOneWidget);
+
+        await tester.tap(find.text('前往系统设置'));
+        await tester.pumpAndSettle();
+        expect(calRepo.openedSettings, isTrue);
+      },
+    );
+
+    testWidgets(
+      'Fix 2: pre-write LLM semantic analysis detects calendar conflict, shows advice and saves long-term memory',
+      (WidgetTester tester) async {
+        final targetStart = DateTime(2026, 12, 8, 15, 0);
+        final targetEnd = DateTime(2026, 12, 8, 16, 0);
+        final calRepo = InMemoryCalendarRepository(
+          initialPermission: CalendarPermissionStatus.granted,
+          seedEvents: [
+            CalendarEventItem(
+              eventId: 'existing_1',
+              title: '架构评审会',
+              start: DateTime(2026, 12, 8, 15, 30),
+              end: DateTime(2026, 12, 8, 16, 30),
+            ),
+          ],
+        );
+        final memStore = InMemoryMemoryStore();
+        final ocrRepo = FakeOcrRepository(
+          nextResult: const OcrResult(
+            cancelled: false,
+            text: '11:42\n5G\n项目群\n明天下午3点和老张在海岸城星巴克碰需求',
+            lineCount: 4,
+            confidence: 0.95,
+          ),
+        );
+        final fakeAnalyzer = FakeOcrSemanticAnalyzer(
+          nextResult: OcrSemanticResult(
+            source: 'cloud_llm',
+            title: '与老张碰需求',
+            start: targetStart,
+            end: targetEnd,
+            location: '海岸城星巴克',
+            summary: '约定明天下午 3 点在海岸城星巴克和老张讨论需求。',
+            advice: '与 15:30 架构评审冲突，建议把碰头提前到 14:00。',
+            memoryCandidates: const [
+              ExtractedMemory(
+                category: MemoryCategory.contact,
+                factKey: 'contact_lao_zhang_coffee',
+                content: '常与老张在海岸城星巴克讨论需求',
+              ),
+            ],
+          ),
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              calendarRepositoryProvider.overrideWithValue(calRepo),
+              notesRepositoryProvider.overrideWithValue(InMemoryNotesStore()),
+              memoryRepositoryProvider.overrideWithValue(memStore),
+              ocrRepositoryProvider.overrideWithValue(ocrRepo),
+              ocrSemanticAnalyzerProvider.overrideWithValue(fakeAnalyzer),
+            ],
+            child: const MaterialApp(home: HomeChatPage()),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byTooltip('离线截图识别'));
+        await tester.pumpAndSettle();
+
+        expect(find.textContaining('意图解读：'), findsOneWidget);
+        expect(find.textContaining('时间冲突：与「架构评审会」重叠 30 分钟'), findsOneWidget);
+        expect(find.textContaining('写前建议：'), findsOneWidget);
+
+        await tester.tap(find.text('写入日历'));
+        await tester.pumpAndSettle();
+
+        expect(calRepo.createCallCount, 1);
+        final savedMems = await memStore.listMemories();
+        expect(savedMems.any((m) => m.content.contains('海岸城星巴克')), isTrue);
       },
     );
   });

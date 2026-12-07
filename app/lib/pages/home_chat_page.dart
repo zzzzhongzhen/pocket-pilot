@@ -140,6 +140,8 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage> {
                     )
                   : ListView.builder(
                       controller: _scrollController,
+                      keyboardDismissBehavior:
+                          ScrollViewKeyboardDismissBehavior.onDrag,
                       padding: const EdgeInsets.fromLTRB(12, 12, 12, 20),
                       itemCount: chatState.messages.length,
                       itemBuilder: (context, index) {
@@ -169,6 +171,9 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage> {
                           onSaveScreenshotNote: () => ref
                               .read(chatProvider.notifier)
                               .saveScreenshotDraftToNote(msg.id),
+                          onOpenCalendarSettings: () => ref
+                              .read(chatProvider.notifier)
+                              .openCalendarSystemSettings(),
                         );
                       },
                     ),
@@ -291,6 +296,7 @@ class _MessageBubble extends StatelessWidget {
     required this.onScreenshotDraftEdit,
     required this.onSaveScreenshotCalendar,
     required this.onSaveScreenshotNote,
+    required this.onOpenCalendarSettings,
   });
 
   final ChatMessage message;
@@ -300,6 +306,7 @@ class _MessageBubble extends StatelessWidget {
   final void Function(String title, String location) onScreenshotDraftEdit;
   final VoidCallback onSaveScreenshotCalendar;
   final VoidCallback onSaveScreenshotNote;
+  final VoidCallback onOpenCalendarSettings;
 
   @override
   Widget build(BuildContext context) {
@@ -357,6 +364,7 @@ class _MessageBubble extends StatelessWidget {
                 onChanged: onScreenshotDraftEdit,
                 onSaveCalendar: onSaveScreenshotCalendar,
                 onSaveNote: onSaveScreenshotNote,
+                onOpenSettings: onOpenCalendarSettings,
               ),
             if (!isUser && message.noteDraft != null)
               Container(
@@ -576,12 +584,14 @@ class _ScreenshotDraftCard extends StatefulWidget {
     required this.onChanged,
     required this.onSaveCalendar,
     required this.onSaveNote,
+    required this.onOpenSettings,
   });
 
   final ScreenshotDraftState draft;
   final void Function(String title, String location) onChanged;
   final VoidCallback onSaveCalendar;
   final VoidCallback onSaveNote;
+  final VoidCallback onOpenSettings;
 
   @override
   State<_ScreenshotDraftCard> createState() => _ScreenshotDraftCardState();
@@ -595,6 +605,9 @@ class _ScreenshotDraftCardState extends State<_ScreenshotDraftCard> {
     text: widget.draft.location ?? '',
   );
   bool _showRawText = false;
+
+  static String _hm(DateTime dt) =>
+      '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
 
   @override
   void dispose() {
@@ -611,8 +624,7 @@ class _ScreenshotDraftCardState extends State<_ScreenshotDraftCard> {
     final end = draft.end;
     final timeStr =
         '${start.year}-${start.month.toString().padLeft(2, '0')}-${start.day.toString().padLeft(2, '0')} '
-        '${start.hour.toString().padLeft(2, '0')}:${start.minute.toString().padLeft(2, '0')}–'
-        '${end.hour.toString().padLeft(2, '0')}:${end.minute.toString().padLeft(2, '0')}';
+        '${_hm(start)}–${_hm(end)}';
 
     return Container(
       margin: const EdgeInsets.only(top: 8),
@@ -621,7 +633,9 @@ class _ScreenshotDraftCardState extends State<_ScreenshotDraftCard> {
         color: colors.surface,
         borderRadius: BorderRadius.circular(10),
         border: Border.all(
-          color: draft.isDegraded ? colors.tertiary : colors.outlineVariant,
+          color: draft.conflicts.isNotEmpty
+              ? colors.error
+              : (draft.isDegraded ? colors.tertiary : colors.outlineVariant),
         ),
       ),
       child: Column(
@@ -643,12 +657,71 @@ class _ScreenshotDraftCardState extends State<_ScreenshotDraftCard> {
               ),
             ],
           ),
+          if (draft.semanticSummary != null && draft.semanticSummary!.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Text(
+                '意图解读：${draft.semanticSummary!}',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: colors.onSurface,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ),
           if (draft.isDegraded && draft.degradedReason != null)
             Padding(
               padding: const EdgeInsets.only(bottom: 6),
               child: Text(
                 draft.degradedReason!,
                 style: TextStyle(fontSize: 12, color: colors.error),
+              ),
+            ),
+          if (draft.conflicts.isNotEmpty)
+            Container(
+              width: double.infinity,
+              margin: const EdgeInsets.only(bottom: 8),
+              padding: const EdgeInsets.all(8),
+              decoration: BoxDecoration(
+                color: colors.errorContainer.withValues(alpha: 0.45),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  for (final c in draft.conflicts)
+                    Text(
+                      '⚠️ 时间冲突：与「${c.first.eventId == '__ocr_draft__' ? c.second.title : c.first.title}」'
+                      '重叠 ${c.overlapMinutes} 分钟',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: colors.error,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                ],
+              ),
+            )
+          else if (draft.conflictCheckNote != null)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Text(
+                draft.conflictCheckNote!,
+                style: TextStyle(fontSize: 11, color: colors.onSurfaceVariant),
+              ),
+            ),
+          if (draft.aiAdvice != null && draft.aiAdvice!.isNotEmpty)
+            Container(
+              width: double.infinity,
+              margin: const EdgeInsets.only(bottom: 8),
+              padding: const EdgeInsets.all(8),
+              decoration: BoxDecoration(
+                color: colors.primaryContainer.withValues(alpha: 0.35),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Text(
+                '💡 写前建议：${draft.aiAdvice!}',
+                style: const TextStyle(fontSize: 12, height: 1.35),
               ),
             ),
           if (_showRawText && draft.rawText.isNotEmpty)
@@ -689,6 +762,35 @@ class _ScreenshotDraftCardState extends State<_ScreenshotDraftCard> {
             '时间：$timeStr',
             style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant),
           ),
+          if (draft.calendarFeedback != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Row(
+                children: [
+                  Icon(Icons.error_outline, size: 15, color: colors.error),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      draft.calendarFeedback!,
+                      style: TextStyle(fontSize: 12, color: colors.error),
+                    ),
+                  ),
+                  if (draft.needsPermissionSettings)
+                    TextButton(
+                      onPressed: widget.onOpenSettings,
+                      child: const Text('前往系统设置'),
+                    ),
+                ],
+              ),
+            ),
+          if (draft.savedMemoriesCount > 0)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text(
+                '🧠 已同步沉淀 ${draft.savedMemoriesCount} 条长期记忆',
+                style: TextStyle(fontSize: 11, color: colors.primary),
+              ),
+            ),
           const SizedBox(height: 8),
           Wrap(
             spacing: 8,
@@ -784,8 +886,11 @@ class _MorningBriefCard extends StatelessWidget {
                   visualDensity: VisualDensity.compact,
                 )
               else
-                const Chip(
-                  label: Text('离线暂无法获取天气', style: TextStyle(fontSize: 11)),
+                Chip(
+                  label: Text(
+                    report.weatherUnavailableReason ?? '离线暂无法获取天气',
+                    style: const TextStyle(fontSize: 11),
+                  ),
                   visualDensity: VisualDensity.compact,
                 ),
             ],

@@ -1,6 +1,7 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../config/app_config.dart';
 import '../models/calendar_event.dart';
 import '../models/local_model_info.dart';
 import '../providers/calendar_provider.dart';
@@ -102,6 +103,18 @@ class SettingsPage extends ConsumerWidget {
           Text('系统权限检查', style: theme.textTheme.titleMedium),
           const SizedBox(height: 8),
           const _PermissionsCard(),
+          const SizedBox(height: 12),
+          Card(
+            child: ListTile(
+              leading: const Icon(Icons.cloud_outlined),
+              title: const Text('当前云端后端地址'),
+              subtitle: Text(
+                '${AppConfig.apiBaseUrl}\n'
+                '（iPhone 真机需用 --dart-define=API_BASE_URL=http://<Mac局域网IP>:8000 启动）',
+                style: theme.textTheme.bodySmall,
+              ),
+            ),
+          ),
         ],
       ),
     );

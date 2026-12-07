@@ -1,15 +1,26 @@
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:pocket_pilot/main.dart';
 import 'package:pocket_pilot/models/calendar_event.dart';
+import 'package:pocket_pilot/models/local_model_info.dart';
 import 'package:pocket_pilot/pages/home_chat_page.dart';
 import 'package:pocket_pilot/providers/calendar_provider.dart';
 import 'package:pocket_pilot/providers/chat_provider.dart';
+import 'package:pocket_pilot/providers/memory_provider.dart';
 import 'package:pocket_pilot/providers/notes_provider.dart';
+import 'package:pocket_pilot/providers/settings_provider.dart';
 import 'package:pocket_pilot/services/brief_weather_client.dart';
 import 'package:pocket_pilot/services/calendar_repository.dart';
 import 'package:pocket_pilot/services/morning_brief_analyzer.dart';
+import 'package:pocket_pilot/storage/local_memory_store.dart';
 import 'package:pocket_pilot/storage/local_notes_store.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   group('M4e Deterministic Morning Brief & Conflict Detection Hard Boundaries', () {
@@ -183,6 +194,86 @@ void main() {
       expect(find.textContaining('建议带伞'), findsOneWidget);
       expect(find.text('项目周会'), findsOneWidget);
       expect(find.text('客户回访'), findsOneWidget);
+    });
+
+    test(
+      'Fix 3: HttpBriefWeatherClient falls back directly to Open-Meteo HTTPS when local backend is unreachable',
+      () async {
+        final requestedHosts = <String>[];
+        final client = HttpBriefWeatherClient(
+          baseUrl: 'http://127.0.0.1:8000',
+          clientFactory: () => MockClient((req) async {
+            requestedHosts.add(req.url.host);
+            if (req.url.host == '127.0.0.1') {
+              throw const SocketException('Connection refused');
+            }
+            return http.Response(
+              jsonEncode({
+                'current_weather': {'temperature': 23.0, 'windspeed': 8.0, 'weathercode': 61},
+                'daily': {
+                  'time': ['2026-12-07'],
+                  'weathercode': [61],
+                  'temperature_2m_min': [18.0],
+                  'temperature_2m_max': [25.0],
+                  'precipitation_probability_max': [55],
+                  'precipitation_sum': [2.1],
+                },
+              }),
+              200,
+            );
+          }),
+        );
+
+        final res = await client.fetchDailyWeatherResult(city: '深圳');
+        expect(requestedHosts, ['127.0.0.1', 'api.open-meteo.com']);
+        expect(res.usedDirectFallback, isTrue);
+        expect(res.snapshot, isNotNull);
+        expect(res.snapshot!.precipitationProbabilityMax, 55);
+      },
+    );
+
+    testWidgets('Fix 3 & 4: localOnly mode skips weather fetch and tapping outside unfocuses keyboard', (
+      WidgetTester tester,
+    ) async {
+      SharedPreferences.setMockInitialValues({});
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            calendarRepositoryProvider.overrideWithValue(
+              InMemoryCalendarRepository(),
+            ),
+            notesRepositoryProvider.overrideWithValue(InMemoryNotesStore()),
+            memoryRepositoryProvider.overrideWithValue(InMemoryMemoryStore()),
+          ],
+          child: const PocketPilotApp(),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Fix 4: 点击输入框获取焦点后，点击空白区域自动收起键盘（失焦）
+      final inputFinder = find.byType(TextField);
+      await tester.tap(inputFinder);
+      await tester.pump();
+      expect(FocusManager.instance.primaryFocus?.hasPrimaryFocus, isTrue);
+
+      await tester.tap(find.text('PocketPilot'));
+      await tester.pump();
+      expect(FocusManager.instance.primaryFocus?.context?.widget, isNot(isA<EditableText>()));
+
+      // Fix 3: 切换仅本地隐私模式，简报不联网并明确提示模式原因
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(HomeChatPage)),
+      );
+      await tester.runAsync(
+        () => container
+            .read(settingsProvider.notifier)
+            .setInferenceMode(InferenceMode.localOnly),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byTooltip('今日简报'));
+      await tester.pumpAndSettle();
+      expect(find.text('仅本地隐私模式 · 不联网查天气'), findsOneWidget);
     });
   });
 }
