@@ -1,7 +1,9 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../models/calendar_event.dart';
 import '../models/local_model_info.dart';
+import '../providers/calendar_provider.dart';
 import '../providers/settings_provider.dart';
 
 class SettingsPage extends ConsumerWidget {
@@ -96,7 +98,51 @@ class SettingsPage extends ConsumerWidget {
               onCancel: () => notifier.cancelDownload(spec.id),
               onDelete: () => notifier.deleteModel(spec.id),
             ),
+          const SizedBox(height: 16),
+          Text('系统权限检查', style: theme.textTheme.titleMedium),
+          const SizedBox(height: 8),
+          const _PermissionsCard(),
         ],
+      ),
+    );
+  }
+}
+
+class _PermissionsCard extends ConsumerWidget {
+  const _PermissionsCard();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final calState = ref.watch(calendarProvider);
+    final notifier = ref.read(calendarProvider.notifier);
+    final status = calState.permissionStatus;
+    final colors = Theme.of(context).colorScheme;
+
+    return Card(
+      child: ListTile(
+        leading: Icon(
+          Icons.calendar_month_outlined,
+          color: status.isGranted ? colors.primary : colors.onSurfaceVariant,
+        ),
+        title: const Text('系统日历（iOS EventKit）'),
+        subtitle: Text(status.displayLabel),
+        trailing: switch (status) {
+          CalendarPermissionStatus.granted => IconButton(
+            tooltip: '刷新状态',
+            icon: const Icon(Icons.refresh_rounded),
+            onPressed: () => notifier.refresh(),
+          ),
+          CalendarPermissionStatus.notDetermined => FilledButton.tonal(
+            onPressed: () => notifier.requestPermissionAndRefresh(),
+            child: const Text('去授权'),
+          ),
+          CalendarPermissionStatus.denied ||
+          CalendarPermissionStatus.restricted => TextButton(
+            onPressed: () => notifier.openSystemSettings(),
+            child: const Text('去设置'),
+          ),
+          CalendarPermissionStatus.unsupported => const SizedBox.shrink(),
+        },
       ),
     );
   }

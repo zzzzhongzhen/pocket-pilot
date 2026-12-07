@@ -15,5 +15,8 @@ import UIKit
     if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "LocalLlmPlugin") {
       LocalLlmPlugin.register(with: registrar)
     }
+    if let nativeRegistrar = engineBridge.pluginRegistry.registrar(forPlugin: "NativeActionPlugin") {
+      NativeActionPlugin.register(with: nativeRegistrar)
+    }
   }
 }

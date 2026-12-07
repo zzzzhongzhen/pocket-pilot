@@ -90,8 +90,8 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage> {
         actions: [
           _StatusChip(connectionState: chatState.connectionState),
           IconButton(
-            tooltip: '私人备忘',
-            icon: const Icon(Icons.lock_outline_rounded),
+            tooltip: '日程与记忆',
+            icon: const Icon(Icons.calendar_month_outlined),
             onPressed: openNotes,
           ),
           IconButton(

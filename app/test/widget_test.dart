@@ -6,9 +6,11 @@ import 'package:material_ui/material_ui.dart';
 import 'package:pocket_pilot/main.dart';
 import 'package:pocket_pilot/models/chat_event.dart';
 import 'package:pocket_pilot/pages/notes_page.dart';
+import 'package:pocket_pilot/providers/calendar_provider.dart';
 import 'package:pocket_pilot/providers/chat_provider.dart';
 import 'package:pocket_pilot/providers/memory_provider.dart';
 import 'package:pocket_pilot/providers/notes_provider.dart';
+import 'package:pocket_pilot/services/calendar_repository.dart';
 import 'package:pocket_pilot/services/chat_engine.dart';
 import 'package:pocket_pilot/storage/local_memory_store.dart';
 import 'package:pocket_pilot/storage/local_notes_store.dart';
@@ -99,10 +101,13 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
+          calendarRepositoryProvider.overrideWithValue(
+            InMemoryCalendarRepository(),
+          ),
           notesRepositoryProvider.overrideWithValue(InMemoryNotesStore()),
           memoryRepositoryProvider.overrideWithValue(InMemoryMemoryStore()),
         ],
-        child: const MaterialApp(home: NotesPage()),
+        child: const MaterialApp(home: NotesPage(initialTabIndex: 1)),
       ),
     );
     await tester.pumpAndSettle();

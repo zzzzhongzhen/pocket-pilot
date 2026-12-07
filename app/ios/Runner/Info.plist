@@ -33,6 +33,10 @@
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>PocketPilot 需要在本地开发联调时连接局域网内的后端服务。</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>PocketPilot 需要读写您的系统日历，用于查看近期日程、检查会议冲突以及在您确认后落地/更新日程。</string>
+	<key>NSCalendarsUsageDescription</key>
+	<string>PocketPilot 需要读写您的系统日历，用于查看近期日程与落地您确认的行动安排。</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
