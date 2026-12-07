@@ -61,6 +61,11 @@ sealed class SseEvent {
         runId: runId,
         text: payload['text']?.toString() ?? '',
       ),
+      'action_required' => _parseActionRequired(
+        eventId: eventId,
+        runId: runId,
+        payload: payload,
+      ),
       'error' => ErrorEvent(
         eventId: eventId,
         runId: runId,
@@ -70,6 +75,30 @@ sealed class SseEvent {
       'done' => _parseDone(eventId: eventId, runId: runId, payload: payload),
       _ => null,
     };
+  }
+
+  static ActionRequiredEvent _parseActionRequired({
+    required int eventId,
+    required String runId,
+    required Map<String, dynamic> payload,
+  }) {
+    final rawKind = payload['kind']?.toString() ?? 'client_tool_request';
+    final kind = rawKind == 'approval'
+        ? ActionRequiredKind.approval
+        : ActionRequiredKind.clientTool;
+    return ActionRequiredEvent(
+      eventId: eventId,
+      runId: runId,
+      actionId: payload['action_id']?.toString() ?? '',
+      kind: kind,
+      riskLevel: payload['risk_level']?.toString() ?? 'read_only',
+      tool: payload['tool']?.toString() ?? 'unknown',
+      idempotencyKey: payload['idempotency_key']?.toString() ?? '',
+      summary: payload['summary']?.toString() ?? '',
+      args: payload['args'] is Map<String, dynamic>
+          ? payload['args'] as Map<String, dynamic>
+          : <String, dynamic>{},
+    );
   }
 
   static DoneEvent _parseDone({
@@ -162,4 +191,36 @@ final class DoneEvent extends SseEvent {
   final int latencyMs;
   final int promptTokens;
   final int completionTokens;
+}
+
+/// M4 新增：服务端 LangGraph interrupt 挂起后向客户端发出的动作请求类别。
+enum ActionRequiredKind {
+  /// M4b：只读脱敏客户端工具（如计算手机空闲时段，无需弹窗打扰）。
+  clientTool,
+
+  /// M4c：涉及修改/删除/写入系统日历的操作，必须弹窗等待用户明确审批。
+  approval,
+}
+
+/// M4 增量扩展到 `sealed class SseEvent` 的第 7 类事件。
+final class ActionRequiredEvent extends SseEvent {
+  const ActionRequiredEvent({
+    required super.eventId,
+    required super.runId,
+    required this.actionId,
+    required this.kind,
+    required this.riskLevel,
+    required this.tool,
+    required this.idempotencyKey,
+    required this.summary,
+    required this.args,
+  });
+
+  final String actionId;
+  final ActionRequiredKind kind;
+  final String riskLevel;
+  final String tool;
+  final String idempotencyKey;
+  final String summary;
+  final Map<String, dynamic> args;
 }

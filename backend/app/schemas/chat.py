@@ -7,7 +7,7 @@ M1 · 协议层：请求体 + 结构化 SSE 事件模型
    并预留 run_id 和 event_id，方便以后无缝升级「断网后按 Last-Event-ID 断点续传」。
 """
 from typing import Any, Literal
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 import json
 
 class ChatRequest(BaseModel):
@@ -34,15 +34,54 @@ class ChatRequest(BaseModel):
             cleaned.append(text)
         return cleaned
 
-# 允许推送给 Flutter 的 6 种结构化 SSE 事件类型
+# 允许推送给 Flutter 的 7 种结构化 SSE 事件类型（M4 增量新增 action_required）
 SseEventType = Literal[
-    "status",      # 当前阶段提示，如 thinking / tool_calling
-    "tool_start",  # 开始调用某个工具（UI 展示工具卡片）
-    "tool_end",    # 工具执行完毕（附简短结果摘要）
-    "delta",       # 正文增量 token chunk
-    "error",       # 错误信息（限流/超时/异常）
-    "done",        # 本轮结束（附 latency_ms、token 用量、source="cloud"）
+    "status",           # 当前阶段提示，如 thinking / tool_calling / waiting_action
+    "tool_start",       # 开始调用某个工具（UI 展示工具卡片）
+    "tool_end",         # 工具执行完毕（附简短结果摘要）
+    "delta",            # 正文增量 token chunk
+    "action_required",  # M4: LangGraph interrupt 挂起，等待客户端执行脱敏工具或人工审批
+    "error",            # 错误信息（限流/超时/异常）
+    "done",             # 本轮结束（附 latency_ms、token 用量、source="cloud"）
 ]
+
+
+class FreeSlotItem(BaseModel):
+    """M4b 脱敏空闲时段单条结构：严禁携带日程标题、地点、备注等额外字段。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    start_iso: str
+    end_iso: str
+    duration_minutes: int = Field(..., ge=1)
+
+
+class FreeSlotsToolResult(BaseModel):
+    """M4b 云端反查手机空闲时段的严格白名单回传载荷（extra='forbid' 物理拦截标题泄漏）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    timezone: str = "Asia/Shanghai"
+    busy_event_count: int = Field(default=0, ge=0)
+    free_slots: list[FreeSlotItem] = Field(default_factory=list)
+
+
+class ResumeRunRequest(BaseModel):
+    """M4b/M4c 客户端完成本地只读计算或人工审批后的恢复请求体。"""
+
+    thread_id: str = Field(..., min_length=1)
+    action_id: str = Field(..., min_length=1)
+    idempotency_key: str = Field(..., min_length=1)
+    approved: bool = True
+    status: Literal[
+        "ok",
+        "cancelled",
+        "permission_denied",
+        "unsupported_platform",
+        "timeout",
+        "error",
+    ] = "ok"
+    result: dict[str, Any] = Field(default_factory=dict)
 
 
 class SseEvent(BaseModel):

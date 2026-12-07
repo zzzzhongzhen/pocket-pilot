@@ -12,7 +12,7 @@ import 'local_llm_bridge.dart';
 import 'offline_hybrid_rag.dart';
 
 /// M3 · 端云智能协同代理引擎：实现同一套 [ChatEngine] 接口，对上层完全透明。
-class HybridRouterEngine implements ChatEngine {
+class HybridRouterEngine implements ResumableChatEngine {
   HybridRouterEngine({
     required this.router,
     required this.ragService,
@@ -196,6 +196,41 @@ class HybridRouterEngine implements ChatEngine {
       cancel: cancel,
       routeDecision: decision,
       recalledMemoriesFuture: recalledCompleter.future,
+    );
+  }
+
+  @override
+  ChatStreamHandle resumeAction({
+    required String runId,
+    required String threadId,
+    required String actionId,
+    required String idempotencyKey,
+    required bool approved,
+    required String status,
+    required Map<String, Object?> result,
+  }) {
+    final cloud = cloudEngine;
+    if (cloud is ResumableChatEngine) {
+      return cloud.resumeAction(
+        runId: runId,
+        threadId: threadId,
+        actionId: actionId,
+        idempotencyKey: idempotencyKey,
+        approved: approved,
+        status: status,
+        result: result,
+      );
+    }
+    return ChatStreamHandle(
+      stream: Stream.value(
+        ErrorEvent(
+          eventId: 0,
+          runId: runId,
+          code: 'UNSUPPORTED_RESUME',
+          message: '当前推理引擎不支持客户端动作恢复。',
+        ),
+      ),
+      cancel: () async {},
     );
   }
 }

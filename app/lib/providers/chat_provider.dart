@@ -8,13 +8,21 @@ import '../models/chat_message.dart';
 import '../models/local_model_info.dart';
 import '../models/private_note.dart';
 import '../services/chat_engine.dart';
+import '../services/client_action_coordinator.dart';
 import '../services/hybrid_router.dart';
 import '../services/hybrid_router_engine.dart';
 import '../services/local_llm_chat_engine.dart';
 import '../services/sse_chat_client.dart';
+import 'calendar_provider.dart';
 import 'memory_provider.dart';
 import 'notes_provider.dart';
 import 'settings_provider.dart';
+
+final clientActionCoordinatorProvider = Provider<ClientActionCoordinator>(
+  (ref) => ClientActionCoordinator(
+    calendarRepository: ref.watch(calendarRepositoryProvider),
+  ),
+);
 
 /// 推理引擎依赖注入点：按设置页开关动态切换云端 SSE、端侧本地或 M3 智能端云路由器。
 final chatEngineProvider = Provider<ChatEngine>((ref) {
@@ -100,6 +108,7 @@ class ChatNotifier extends Notifier<ChatState> {
   ChatStreamHandle? _activeHandle;
   int _msgSeq = 0;
   bool _isSending = false;
+  bool _awaitingClientAction = false;
 
   @override
   ChatState build() {
@@ -195,6 +204,7 @@ class ChatNotifier extends Notifier<ChatState> {
         );
       }
 
+      _awaitingClientAction = false;
       _subscription = handle.stream.listen(
         (event) => _handleEvent(assistantId, event, originalPrompt: text),
         onError: (Object error, StackTrace stackTrace) {
@@ -205,6 +215,12 @@ class ChatNotifier extends Notifier<ChatState> {
           );
         },
         onDone: () {
+          // 若是因等待客户端动作（M4b/M4c）而正常结束本波 SSE 流，不视为断网失败
+          if (_awaitingClientAction) {
+            _subscription = null;
+            _activeHandle = null;
+            return;
+          }
           // 如果未收到 done/error 帧就意外断流，保留已收到的半截文字并提示可重试
           if (state.isBusy) {
             _updateMessage(
@@ -321,6 +337,20 @@ class ChatNotifier extends Notifier<ChatState> {
           state = state.copyWith(connectionState: ChatConnectionState.streaming);
         }
 
+      case ActionRequiredEvent():
+        _awaitingClientAction = true;
+        if (event.kind == ActionRequiredKind.clientTool) {
+          unawaited(
+            _handleAutoClientTool(
+              assistantId: assistantId,
+              event: event,
+              originalPrompt: originalPrompt,
+            ),
+          );
+        } else {
+          state = state.copyWith(connectionState: ChatConnectionState.idle);
+        }
+
       case ErrorEvent(:final code, :final message):
         if (code == 'MODEL_NOT_DOWNLOADED') {
           _updateMessage(
@@ -361,6 +391,117 @@ class ChatNotifier extends Notifier<ChatState> {
           clearRetry: true,
         );
     }
+  }
+
+  /// M4b：自动静默执行只读脱敏客户端工具（如计算空闲时段）并调 `/resume` 续接流式回复。
+  Future<void> _handleAutoClientTool({
+    required String assistantId,
+    required ActionRequiredEvent event,
+    required String originalPrompt,
+  }) async {
+    _updateMessage(
+      assistantId,
+      (msg) => msg.copyWith(
+        toolCalls: [
+          ...msg.toolCalls,
+          ToolCallRecord(tool: event.tool, args: event.args),
+        ],
+      ),
+    );
+    state = state.copyWith(connectionState: ChatConnectionState.toolCalling);
+
+    final coordinator = ref.read(clientActionCoordinatorProvider);
+    final outcome = await coordinator.executeReadOnlyTool(event);
+
+    _updateMessage(assistantId, (msg) {
+      final updatedTools = [...msg.toolCalls];
+      final idx = updatedTools.lastIndexWhere(
+        (item) => item.tool == event.tool && !item.isCompleted,
+      );
+      final summary = switch (outcome.status) {
+        'ok' => '已在本地完成空闲时段脱敏计算（不含日程标题）',
+        'timeout' => '本地日历读取超时，已降级通知云端',
+        'permission_denied' => '未授予日历权限，已降级通知云端',
+        _ => '本地计算降级（${outcome.status}）',
+      };
+      if (idx >= 0) {
+        updatedTools[idx] = updatedTools[idx].copyWith(
+          result: summary,
+          isCompleted: true,
+        );
+      }
+      return msg.copyWith(toolCalls: updatedTools);
+    });
+
+    await _resumeCloudStream(
+      assistantId: assistantId,
+      event: event,
+      outcome: outcome,
+      originalPrompt: originalPrompt,
+    );
+  }
+
+  Future<void> _resumeCloudStream({
+    required String assistantId,
+    required ActionRequiredEvent event,
+    required ClientActionOutcome outcome,
+    required String originalPrompt,
+  }) async {
+    final engine = ref.read(chatEngineProvider);
+    if (engine is! ResumableChatEngine) {
+      _handleTransportFailure(
+        assistantId,
+        errorMessage: '当前模式不支持云端动作恢复。',
+        originalPrompt: originalPrompt,
+      );
+      return;
+    }
+
+    await _cleanupStream();
+    _awaitingClientAction = false;
+    state = state.copyWith(connectionState: ChatConnectionState.thinking);
+
+    final resumedHandle = engine.resumeAction(
+      runId: event.runId,
+      threadId: state.threadId,
+      actionId: event.actionId,
+      idempotencyKey: event.idempotencyKey,
+      approved: outcome.approved,
+      status: outcome.status,
+      result: outcome.result,
+    );
+    _activeHandle = resumedHandle;
+    _subscription = resumedHandle.stream.listen(
+      (ev) => _handleEvent(assistantId, ev, originalPrompt: originalPrompt),
+      onError: (Object error, StackTrace stackTrace) {
+        _handleTransportFailure(
+          assistantId,
+          errorMessage: '恢复连接中断：$error',
+          originalPrompt: originalPrompt,
+        );
+      },
+      onDone: () {
+        if (_awaitingClientAction) {
+          _subscription = null;
+          _activeHandle = null;
+          return;
+        }
+        if (state.isBusy) {
+          _updateMessage(
+            assistantId,
+            (msg) => msg.copyWith(isStreaming: false),
+          );
+          state = state.copyWith(
+            connectionState: ChatConnectionState.disconnected,
+            errorMessage: '恢复流连接已断开，请重试。',
+            retryMessage: originalPrompt,
+          );
+        }
+        _subscription = null;
+        _activeHandle = null;
+      },
+      cancelOnError: true,
+    );
   }
 
   /// ADR-2A：用户点击对话流里的「存入私人备忘」确认卡片后写入本地 SQLite。

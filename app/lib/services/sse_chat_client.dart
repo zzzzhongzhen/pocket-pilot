@@ -70,7 +70,7 @@ class SseFrameParser {
 /// - 对接 `POST /api/v1/chat`（带 15s 响应头连接超时防黑洞网络卡死）；
 /// - 弱网断流自动携带 `Last-Event-ID` 续传 `GET /api/v1/runs/{run_id}/events`（遇 404/4xx 立即止损不空转）；
 /// - 点击【停止】0ms 立即关闭本地连接并打断退避，同时异步通知后端 `POST /runs/{run_id}/cancel`。
-class SseChatClient implements ChatEngine {
+class SseChatClient implements ResumableChatEngine {
   SseChatClient({
     String? baseUrl,
     http.Client Function()? clientFactory,
@@ -93,11 +93,51 @@ class SseChatClient implements ChatEngine {
     required String message,
     List<String> memoryContext = const [],
   }) {
+    return _openSseSession(
+      initialUri: Uri.parse('$_baseUrl/api/v1/chat'),
+      initialBody: {
+        'user_id': userId,
+        'thread_id': threadId,
+        'message': message,
+        if (memoryContext.isNotEmpty) 'memory_context': memoryContext,
+      },
+    );
+  }
+
+  @override
+  ChatStreamHandle resumeAction({
+    required String runId,
+    required String threadId,
+    required String actionId,
+    required String idempotencyKey,
+    required bool approved,
+    required String status,
+    required Map<String, Object?> result,
+  }) {
+    return _openSseSession(
+      initialUri: Uri.parse('$_baseUrl/api/v1/runs/$runId/resume'),
+      initialBody: {
+        'thread_id': threadId,
+        'action_id': actionId,
+        'idempotency_key': idempotencyKey,
+        'approved': approved,
+        'status': status,
+        'result': result,
+      },
+      presetRunId: runId,
+    );
+  }
+
+  ChatStreamHandle _openSseSession({
+    required Uri initialUri,
+    required Map<String, Object?> initialBody,
+    String? presetRunId,
+  }) {
     http.Client? activeClient;
     final controller = StreamController<SseEvent>();
     final cancelCompleter = Completer<void>();
     var isCancelled = false;
-    String? activeRunId;
+    String? activeRunId = presetRunId;
     var lastEventId = 0;
 
     Future<void> notifyServerCancel(String runId) async {
@@ -164,7 +204,9 @@ class SseChatClient implements ChatEngine {
           }
           emitted += 1;
           controller.add(event);
-          if (event is DoneEvent || event is ErrorEvent) {
+          if (event is DoneEvent ||
+              event is ErrorEvent ||
+              event is ActionRequiredEvent) {
             reachedTerminal = true;
           }
         }
@@ -179,15 +221,10 @@ class SseChatClient implements ChatEngine {
 
     Future<void> run() async {
       try {
-        final initialReq = http.Request('POST', Uri.parse('$_baseUrl/api/v1/chat'))
+        final initialReq = http.Request('POST', initialUri)
           ..headers['Content-Type'] = 'application/json'
           ..headers['Accept'] = 'text/event-stream'
-          ..body = jsonEncode({
-            'user_id': userId,
-            'thread_id': threadId,
-            'message': message,
-            if (memoryContext.isNotEmpty) 'memory_context': memoryContext,
-          });
+          ..body = jsonEncode(initialBody);
 
         var done = false;
         Object? lastError;

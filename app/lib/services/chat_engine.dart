@@ -34,3 +34,17 @@ abstract interface class ChatEngine {
     List<String> memoryContext = const [],
   });
 }
+
+/// M4 增量扩展：支持恢复被服务端 LangGraph `interrupt()` 挂起的会话流。
+/// 由 [SseChatClient] 与 [HybridRouterEngine] 实现，[LocalLlmChatEngine] 零改动。
+abstract interface class ResumableChatEngine implements ChatEngine {
+  ChatStreamHandle resumeAction({
+    required String runId,
+    required String threadId,
+    required String actionId,
+    required String idempotencyKey,
+    required bool approved,
+    required String status,
+    required Map<String, Object?> result,
+  });
+}
