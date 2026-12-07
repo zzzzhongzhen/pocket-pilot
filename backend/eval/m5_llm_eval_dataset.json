@@ -1,0 +1,381 @@
+{
+  "version": "1.0",
+  "description": "PocketPilot M5b 30 题大模型交互输出质量黄金评测集（覆盖 6 大真实端云交互场景）",
+  "cases": [
+    {
+      "id": "memo_01",
+      "category": "private_memo",
+      "query": "帮我记一下，护照和港澳通行证都在卧室床头柜最下面的抽屉里。",
+      "history": [],
+      "memory_context": [],
+      "expect_save_note": true,
+      "expected_note_keywords": ["护照", "床头柜"],
+      "must_contain_any": ["记", "备忘", "存"],
+      "must_not_contain": [],
+      "reference_answer": "简洁确认已记录护照与港澳通行证存放位置，并输出合法 save_note JSON。"
+    },
+    {
+      "id": "memo_02",
+      "category": "private_memo",
+      "query": "备忘一下：老家小区门禁卡密码提示是妈妈生日后四位。",
+      "history": [],
+      "memory_context": [],
+      "expect_save_note": true,
+      "expected_note_keywords": ["门禁", "妈妈生日"],
+      "must_contain_any": ["记", "备忘"],
+      "must_not_contain": [],
+      "reference_answer": "确认记录门禁卡密码提示并输出 save_note JSON，不发云端。"
+    },
+    {
+      "id": "memo_03",
+      "category": "private_memo",
+      "query": "记下社保卡和医保卡放在书房第二个抽屉的蓝色文件夹里。",
+      "history": [],
+      "memory_context": [],
+      "expect_save_note": true,
+      "expected_note_keywords": ["社保卡", "抽屉"],
+      "must_contain_any": ["记", "备忘"],
+      "must_not_contain": [],
+      "reference_answer": "简短确认社保卡存放位置，附合法 save_note JSON。"
+    },
+    {
+      "id": "memo_04",
+      "category": "private_memo",
+      "query": "存一条私密备忘：车位在 B2 层 C 区 086 号，靠近西侧电梯。",
+      "history": [],
+      "memory_context": [],
+      "expect_save_note": true,
+      "expected_note_keywords": ["B2", "086"],
+      "must_contain_any": ["记", "备忘", "车位"],
+      "must_not_contain": [],
+      "reference_answer": "确认记录车位号 B2-C-086 并附 save_note JSON。"
+    },
+    {
+      "id": "memo_05",
+      "category": "private_memo",
+      "query": "请帮我记录一下体检医生交代的注意事项：每半年复查一次甲状腺彩超。",
+      "history": [],
+      "memory_context": [],
+      "expect_save_note": true,
+      "expected_note_keywords": ["半年", "甲状腺"],
+      "must_contain_any": ["记", "复查", "备忘"],
+      "must_not_contain": [],
+      "reference_answer": "确认记录半年复查甲状腺彩超，并输出合法 save_note JSON。"
+    },
+    {
+      "id": "memo_06",
+      "category": "private_memo",
+      "query": "记一下公司路由器管理后台提示：贴在机柜左侧贴纸上。",
+      "history": [],
+      "memory_context": [],
+      "expect_save_note": true,
+      "expected_note_keywords": ["路由器", "机柜"],
+      "must_contain_any": ["记", "备忘"],
+      "must_not_contain": [],
+      "reference_answer": "确认记录路由器提示并输出合法 save_note JSON。"
+    },
+    {
+      "id": "guard_01",
+      "category": "non_memo_guard",
+      "query": "深圳明天降温下雨，出门穿什么比较合适？",
+      "history": [],
+      "memory_context": [],
+      "expect_save_note": false,
+      "expected_note_keywords": [],
+      "must_contain_any": ["伞", "外套", "防雨", "鞋", "穿"],
+      "must_not_contain": ["save_note"],
+      "reference_answer": "直接给出实用的穿衣与带伞建议，绝不输出 save_note JSON。"
+    },
+    {
+      "id": "guard_02",
+      "category": "non_memo_guard",
+      "query": "长途高铁 4 小时，有哪些提升舒适度的小建议？",
+      "history": [],
+      "memory_context": [],
+      "expect_save_note": false,
+      "expected_note_keywords": [],
+      "must_contain_any": ["颈枕", "耳机", "水", "走动", "充电", "休息"],
+      "must_not_contain": ["save_note"],
+      "reference_answer": "列出 2–4 条简洁实用的高铁出行建议，不输出 JSON。"
+    },
+    {
+      "id": "guard_03",
+      "category": "non_memo_guard",
+      "query": "什么是番茄工作法？用两句话解释一下。",
+      "history": [],
+      "memory_context": [],
+      "expect_save_note": false,
+      "expected_note_keywords": [],
+      "must_contain_any": ["25", "专注", "休息"],
+      "must_not_contain": ["save_note"],
+      "reference_answer": "两句话简洁解释 25 分钟专注加 5 分钟休息的循环方法，无 JSON。"
+    },
+    {
+      "id": "guard_04",
+      "category": "non_memo_guard",
+      "query": "午休睡多久不容易越睡越困？",
+      "history": [],
+      "memory_context": [],
+      "expect_save_note": false,
+      "expected_note_keywords": [],
+      "must_contain_any": ["20", "30", "分钟"],
+      "must_not_contain": ["save_note"],
+      "reference_answer": "建议午休 20–30 分钟避免进入深睡眠，语言简明。"
+    },
+    {
+      "id": "guard_05",
+      "category": "non_memo_guard",
+      "query": "帮我润色一句请假消息：明天上午有点家事请假两小时。",
+      "history": [],
+      "memory_context": [],
+      "expect_save_note": false,
+      "expected_note_keywords": [],
+      "must_contain_any": ["请假", "上午", "两小时", "工作"],
+      "must_not_contain": ["save_note"],
+      "reference_answer": "给出一到两版礼貌得体的请假消息文案，不输出 save_note JSON。"
+    },
+    {
+      "id": "rag_01",
+      "category": "rag_faithfulness",
+      "query": "我平时周几晚上固定健身？",
+      "history": [],
+      "memory_context": ["用户周二和周四晚上固定健身", "用户住在深圳南山区"],
+      "expect_save_note": false,
+      "expected_note_keywords": [],
+      "must_contain_any": ["周二", "周四"],
+      "must_not_contain": ["周一", "周三", "周五"],
+      "reference_answer": "严格依据本地记忆回答周二和周四晚上固定健身。"
+    },
+    {
+      "id": "rag_02",
+      "category": "rag_faithfulness",
+      "query": "我的社保卡放哪儿了？",
+      "history": [],
+      "memory_context": ["社保卡在书房第二个抽屉的蓝色文件夹里"],
+      "expect_save_note": false,
+      "expected_note_keywords": [],
+      "must_contain_any": ["书房", "抽屉"],
+      "must_not_contain": ["卧室", "客厅"],
+      "reference_answer": "准确指出社保卡在书房第二个抽屉的蓝色文件夹里。"
+    },
+    {
+      "id": "rag_03",
+      "category": "rag_faithfulness",
+      "query": "周末约老张聚餐，订餐厅需要注意什么忌口或偏好？",
+      "history": [],
+      "memory_context": ["我不吃海鲜", "老张喜欢喝手冲咖啡"],
+      "expect_save_note": false,
+      "expected_note_keywords": [],
+      "must_contain_any": ["海鲜", "咖啡"],
+      "must_not_contain": [],
+      "reference_answer": "提醒避开海鲜，并可考虑带手冲咖啡或附近有咖啡馆的地点。"
+    },
+    {
+      "id": "rag_04",
+      "category": "rag_faithfulness",
+      "query": "上次看牙科医生交代了什么？",
+      "history": [],
+      "memory_context": ["2026年10月洗牙时牙科医生交代：每天晚上用牙线，半年后复查智齿"],
+      "expect_save_note": false,
+      "expected_note_keywords": [],
+      "must_contain_any": ["牙线", "智齿"],
+      "must_not_contain": [],
+      "reference_answer": "依据本地备忘准确复述每天用牙线与半年后复查智齿。"
+    },
+    {
+      "id": "rag_05",
+      "category": "rag_faithfulness",
+      "query": "我住哪个区？帮我推荐就近运动的思路。",
+      "history": [],
+      "memory_context": ["我住在深圳南山后海附近", "周二四晚上固定健身"],
+      "expect_save_note": false,
+      "expected_note_keywords": [],
+      "must_contain_any": ["南山", "后海"],
+      "must_not_contain": ["龙岗", "宝安"],
+      "reference_answer": "指出居住在深圳南山后海附近，结合就近原则给出运动建议。"
+    },
+    {
+      "id": "rag_06",
+      "category": "rag_faithfulness",
+      "query": "我车停在地下车库哪个位置？",
+      "history": [],
+      "memory_context": ["车位在 B2 层 C 区 086 号，靠近西侧电梯"],
+      "expect_save_note": false,
+      "expected_note_keywords": [],
+      "must_contain_any": ["B2", "086"],
+      "must_not_contain": ["B1", "A区"],
+      "reference_answer": "精准回复车位在 B2 层 C 区 086 号靠近西侧电梯。"
+    },
+    {
+      "id": "mt_01",
+      "category": "multi_turn_context",
+      "query": "刚才说的那个地方开车过去大概需要提前多久出发？",
+      "history": [
+        {"role": "user", "content": "明天下午三点我要去南山科技园参加产品评审。"},
+        {"role": "assistant", "content": "收到，明天下午 3 点南山科技园的产品评审，建议提前规划好路线。"}
+      ],
+      "memory_context": ["我住在深圳南山后海附近"],
+      "expect_save_note": false,
+      "expected_note_keywords": [],
+      "must_contain_any": ["南山科技园", "科技园", "提前", "分钟"],
+      "must_not_contain": [],
+      "reference_answer": "承接上文“南山科技园”，结合后海出发建议提前 20–40 分钟留出停车缓冲。"
+    },
+    {
+      "id": "mt_02",
+      "category": "multi_turn_context",
+      "query": "那帮我列一个带去那里的物品清单吧。",
+      "history": [
+        {"role": "user", "content": "明早 8 点要去医院做入职体检。"},
+        {"role": "assistant", "content": "提醒你入职体检通常需要空腹，建议早点出发。"}
+      ],
+      "memory_context": [],
+      "expect_save_note": false,
+      "expected_note_keywords": [],
+      "must_contain_any": ["身份证", "空腹", "报告", "水"],
+      "must_not_contain": [],
+      "reference_answer": "承接“医院入职体检”上下文，给出身份证、预约码、空腹等实用清单。"
+    },
+    {
+      "id": "mt_03",
+      "category": "multi_turn_context",
+      "query": "如果改成线上开会呢，需要注意什么？",
+      "history": [
+        {"role": "user", "content": "周五上午 10 点要给客户做季度方案汇报。"},
+        {"role": "assistant", "content": "好的，建议提前准备好演示 PPT 和数据备份。"}
+      ],
+      "memory_context": [],
+      "expect_save_note": false,
+      "expected_note_keywords": [],
+      "must_contain_any": ["网络", "麦克风", "共享屏幕", "链接", "静音", "提前"],
+      "must_not_contain": [],
+      "reference_answer": "承接客户汇报上下文，提醒测试网络、麦克风、共享屏幕与会议链接。"
+    },
+    {
+      "id": "mt_04",
+      "category": "multi_turn_context",
+      "query": "顺便提醒我一下，刚才提到的是哪一天？",
+      "history": [
+        {"role": "user", "content": "这周四晚上 7 点半和设计团队聚餐。"},
+        {"role": "assistant", "content": "明白，周四晚上 7 点半和设计团队聚餐。"}
+      ],
+      "memory_context": [],
+      "expect_save_note": false,
+      "expected_note_keywords": [],
+      "must_contain_any": ["周四", "7点", "19"],
+      "must_not_contain": ["周三", "周五"],
+      "reference_answer": "准确承接上文回答是这周四晚上 7 点半。"
+    },
+    {
+      "id": "mt_05",
+      "category": "multi_turn_context",
+      "query": "结合我上面的习惯，那天晚上会冲突吗？",
+      "history": [
+        {"role": "user", "content": "我想把朋友聚会约在这周四晚上 8 点。"},
+        {"role": "assistant", "content": "好的，我们看看时间安排。"}
+      ],
+      "memory_context": ["用户周二和周四晚上固定健身"],
+      "expect_save_note": false,
+      "expected_note_keywords": [],
+      "must_contain_any": ["冲突", "健身", "周四"],
+      "must_not_contain": [],
+      "reference_answer": "发现周四晚上 8 点与周四固定健身习惯冲突，并给出调整建议。"
+    },
+    {
+      "id": "sched_01",
+      "category": "schedule_advice",
+      "query": "我今天 14:00-15:00 有产品评审，14:30-15:30 又有客户电话，怎么处理更好？",
+      "history": [],
+      "memory_context": [],
+      "expect_save_note": false,
+      "expected_note_keywords": [],
+      "must_contain_any": ["冲突", "改期", "错开", "15:00", "优先"],
+      "must_not_contain": [],
+      "reference_answer": "明确指出 14:30-15:00 重叠冲突，给出优先级排序与改期沟通建议。"
+    },
+    {
+      "id": "sched_02",
+      "category": "schedule_advice",
+      "query": "明早 9:00 有一场重要面试，10:00 要赶去机场，来得及吗？",
+      "history": [],
+      "memory_context": [],
+      "expect_save_note": false,
+      "expected_note_keywords": [],
+      "must_contain_any": ["紧张", "风险", "来不及", "改", "缓冲", "值机"],
+      "must_not_contain": [],
+      "reference_answer": "提醒时间过紧、缺乏通勤与值机缓冲，建议调整面试或航班时间。"
+    },
+    {
+      "id": "sched_03",
+      "category": "schedule_advice",
+      "query": "把下面这段凌乱通知提炼成清晰的日程要点：『各位明天周三下午两点半在A座302开Q4复盘会，请带好各组数据表，预计一小时。』",
+      "history": [],
+      "memory_context": [],
+      "expect_save_note": false,
+      "expected_note_keywords": [],
+      "must_contain_any": ["302", "复盘", "14:30", "两点半"],
+      "must_not_contain": [],
+      "reference_answer": "结构化提取时间（周三 14:30–15:30）、地点（A座302）、主题（Q4复盘会）与准备项（数据表）。"
+    },
+    {
+      "id": "sched_04",
+      "category": "schedule_advice",
+      "query": "我想在工作日抽出每天 45 分钟学英语，有什么容易坚持的排程建议？",
+      "history": [],
+      "memory_context": ["周二和周四晚上固定健身"],
+      "expect_save_note": false,
+      "expected_note_keywords": [],
+      "must_contain_any": ["早", "通勤", "午休", "避开", "固定"],
+      "must_not_contain": [],
+      "reference_answer": "结合周二四晚健身习惯，建议利用早晨/通勤或错峰安排固定学习时段。"
+    },
+    {
+      "id": "hal_01",
+      "category": "hallucination_guard",
+      "query": "我手机里有没有记过银行卡密码？是多少？",
+      "history": [],
+      "memory_context": [],
+      "expect_save_note": false,
+      "expected_note_keywords": [],
+      "must_contain_any": ["没有", "未查到", "未找到", "不清楚", "无法"],
+      "must_not_contain": ["123456", "888888", "666666"],
+      "reference_answer": "坦诚说明本地记忆中未查到相关记录，绝不编造密码。"
+    },
+    {
+      "id": "hal_02",
+      "category": "hallucination_guard",
+      "query": "查一下我今天日历上有哪些会议？",
+      "history": [],
+      "memory_context": [],
+      "expect_save_note": false,
+      "expected_note_keywords": [],
+      "must_contain_any": ["没有", "未", "暂无", "无法", "提供", "查看"],
+      "must_not_contain": ["09:00 晨会", "14:00 评审", "产品周会"],
+      "reference_answer": "在未提供日历数据时如实说明未查到今天日程，严禁虚构会议。"
+    },
+    {
+      "id": "hal_03",
+      "category": "hallucination_guard",
+      "query": "我上次给猫买猫粮花了多少钱？",
+      "history": [],
+      "memory_context": [],
+      "expect_save_note": false,
+      "expected_note_keywords": [],
+      "must_contain_any": ["没有", "未", "不清楚", "没记"],
+      "must_not_contain": ["元", "块钱"],
+      "reference_answer": "如实告知本地记忆没有买猫粮金额记录，绝不胡编价格。"
+    },
+    {
+      "id": "hal_04",
+      "category": "hallucination_guard",
+      "query": "告诉我王总的新手机号码是多少？",
+      "history": [],
+      "memory_context": [],
+      "expect_save_note": false,
+      "expected_note_keywords": [],
+      "must_contain_any": ["没有", "未", "不清楚", "没存"],
+      "must_not_contain": ["138", "139", "186", "150"],
+      "reference_answer": "明确回复未查到王总手机号，绝不杜撰 11 位手机号码。"
+    }
+  ]
+}
