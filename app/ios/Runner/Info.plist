@@ -37,6 +37,10 @@
 	<string>PocketPilot 需要读写您的系统日历，用于查看近期日程、检查会议冲突以及在您确认后落地/更新日程。</string>
 	<key>NSCalendarsUsageDescription</key>
 	<string>PocketPilot 需要读写您的系统日历，用于查看近期日程与落地您确认的行动安排。</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>PocketPilot 需要访问您的麦克风，以便通过语音快捷记录日程、备忘或提问。</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>PocketPilot 使用苹果语音识别将您说的话实时转为文字，优先在手机本地离线识别。</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

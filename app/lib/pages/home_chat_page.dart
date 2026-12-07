@@ -5,6 +5,7 @@ import '../models/chat_message.dart';
 import '../models/local_model_info.dart';
 import '../providers/chat_provider.dart';
 import '../providers/settings_provider.dart';
+import '../providers/speech_provider.dart';
 import '../services/morning_brief_analyzer.dart';
 import '../services/ocr_schedule_parser.dart';
 import 'notes_page.dart';
@@ -51,12 +52,29 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage> {
   @override
   Widget build(BuildContext context) {
     final chatState = ref.watch(chatProvider);
+    final speechState = ref.watch(speechProvider);
     final mode = ref.watch(settingsProvider.select((s) => s.inferenceMode));
     final theme = Theme.of(context);
 
     ref.listen<int>(
       chatProvider.select((s) => s.messages.isEmpty ? 0 : s.messages.last.text.length),
       (_, _) => _scrollToBottom(),
+    );
+    ref.listen<int>(
+      speechProvider.select((s) => s.finalSeq),
+      (prev, next) {
+        if (prev != next) {
+          final spoken = ref.read(speechProvider).finalText.trim();
+          if (spoken.isNotEmpty) {
+            final current = _textController.text.trim();
+            final merged = current.isEmpty ? spoken : '$current $spoken';
+            _textController.value = TextEditingValue(
+              text: merged,
+              selection: TextSelection.collapsed(offset: merged.length),
+            );
+          }
+        }
+      },
     );
 
     void openSettings() {
@@ -179,6 +197,22 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage> {
                     ),
             ),
             const Divider(height: 1),
+            if (speechState.isListening)
+              _SpeechListeningBar(
+                partialText: speechState.partialText,
+                level: speechState.level,
+                isOnDevice: speechState.isOnDevice,
+                onCancel: () => ref.read(speechProvider.notifier).cancelListening(),
+                onDone: () => ref.read(speechProvider.notifier).stopListening(),
+              ),
+            if (!speechState.isListening && speechState.errorMessage != null)
+              _SpeechErrorBanner(
+                message: speechState.errorMessage!,
+                needsSettings: speechState.needsSettingsGuidance,
+                onOpenSettings: () =>
+                    ref.read(speechProvider.notifier).openSystemSettings(),
+                onDismiss: () => ref.read(speechProvider.notifier).clearError(),
+              ),
             Padding(
               padding: const EdgeInsets.fromLTRB(12, 8, 12, 10),
               child: Row(
@@ -191,6 +225,25 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage> {
                         : () => ref
                               .read(chatProvider.notifier)
                               .importScreenshotForOcr(),
+                  ),
+                  IconButton(
+                    tooltip: speechState.isListening ? '停止听写' : '语音输入',
+                    icon: Icon(
+                      speechState.isListening
+                          ? Icons.mic_rounded
+                          : Icons.mic_none_rounded,
+                      color: speechState.isListening
+                          ? theme.colorScheme.error
+                          : null,
+                    ),
+                    onPressed: chatState.isBusy
+                        ? null
+                        : () => ref
+                              .read(speechProvider.notifier)
+                              .toggleListening(
+                                requireOnDeviceOnly:
+                                    mode == InferenceMode.localOnly,
+                              ),
                   ),
                   Expanded(
                     child: TextField(
@@ -995,6 +1048,167 @@ class _ToolCallTile extends StatelessWidget {
                 overflow: TextOverflow.ellipsis,
               ),
             ),
+        ],
+      ),
+    );
+  }
+}
+
+
+/// M5c · 实时语音听写波形与流式预览条。
+class _SpeechListeningBar extends StatelessWidget {
+  const _SpeechListeningBar({
+    required this.partialText,
+    required this.level,
+    required this.isOnDevice,
+    required this.onCancel,
+    required this.onDone,
+  });
+
+  final String partialText;
+  final double level;
+  final bool isOnDevice;
+  final VoidCallback onCancel;
+  final VoidCallback onDone;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final barFactors = const [0.45, 0.85, 1.0, 0.72, 0.5];
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.fromLTRB(14, 10, 10, 10),
+      decoration: BoxDecoration(
+        color: colors.primaryContainer.withValues(alpha: 0.45),
+        border: Border(
+          bottom: BorderSide(color: colors.outlineVariant.withValues(alpha: 0.5)),
+        ),
+      ),
+      child: Row(
+        children: [
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              for (final f in barFactors)
+                AnimatedContainer(
+                  duration: const Duration(milliseconds: 90),
+                  width: 3,
+                  height: 6 + (level.clamp(0.08, 1.0) * 16 * f),
+                  margin: const EdgeInsets.symmetric(horizontal: 1.5),
+                  decoration: BoxDecoration(
+                    color: colors.primary,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  children: [
+                    Text(
+                      '正在聆听...',
+                      style: theme.textTheme.labelMedium?.copyWith(
+                        color: colors.primary,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 1,
+                      ),
+                      decoration: BoxDecoration(
+                        color: colors.surface,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Text(
+                        isOnDevice ? '端侧离线识别' : '系统识别',
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          fontSize: 10,
+                          color: colors.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  partialText.isEmpty ? '请直接说出日程、备忘或问题…' : partialText,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: partialText.isEmpty
+                        ? colors.onSurfaceVariant
+                        : colors.onSurface,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          TextButton(
+            onPressed: onCancel,
+            child: const Text('取消'),
+          ),
+          FilledButton.tonal(
+            onPressed: onDone,
+            child: const Text('完成'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// M5c · 语音权限拒绝或异常提示横幅。
+class _SpeechErrorBanner extends StatelessWidget {
+  const _SpeechErrorBanner({
+    required this.message,
+    required this.needsSettings,
+    required this.onOpenSettings,
+    required this.onDismiss,
+  });
+
+  final String message;
+  final bool needsSettings;
+  final VoidCallback onOpenSettings;
+  final VoidCallback onDismiss;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      color: colors.errorContainer.withValues(alpha: 0.7),
+      child: Row(
+        children: [
+          Icon(Icons.mic_off_outlined, size: 18, color: colors.onErrorContainer),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              message,
+              style: TextStyle(fontSize: 12.5, color: colors.onErrorContainer),
+            ),
+          ),
+          if (needsSettings)
+            TextButton(
+              onPressed: onOpenSettings,
+              child: const Text('去设置'),
+            ),
+          IconButton(
+            tooltip: '关闭提示',
+            icon: Icon(Icons.close, size: 16, color: colors.onErrorContainer),
+            onPressed: onDismiss,
+          ),
         ],
       ),
     );

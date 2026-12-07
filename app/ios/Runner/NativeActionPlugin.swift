@@ -1,14 +1,18 @@
+import AVFoundation
 import EventKit
 import Flutter
 import PhotosUI
+import Speech
 import UIKit
 import Vision
 
-/// M4 原生行动力插件：
+/// M4/M5c 原生行动力插件：
 /// - M4a：iOS EventKit 日历权限管理与 CRUD（串行后台队列，回包统一切回主线程）
 /// - M4d：PHPicker 隐私单图选择 + Apple Vision 100% 离线中英文 OCR（原图字节永不出原生作用域）
-final class NativeActionPlugin: NSObject, FlutterPlugin, PHPickerViewControllerDelegate {
+/// - M5c：AVAudioEngine + SFSpeechRecognizer 实时流式语音听写（离线优先 + 隐私硬锁）
+final class NativeActionPlugin: NSObject, FlutterPlugin, FlutterStreamHandler, PHPickerViewControllerDelegate {
   private static let channelName = "com.pocketpilot/native_actions"
+  private static let speechStreamChannelName = "com.pocketpilot/speech_stream"
 
   private let eventStore = EKEventStore()
   private let calendarQueue = DispatchQueue(label: "com.pocketpilot.calendar", qos: .userInitiated)
@@ -16,13 +20,42 @@ final class NativeActionPlugin: NSObject, FlutterPlugin, PHPickerViewControllerD
   private var pendingOcrResult: FlutterResult?
   private var pendingOcrLanguages: [String] = ["zh-Hans", "zh-Hant", "en-US"]
 
+  // M5c 语音听写状态（仅在主线程访问管理生命周期）
+  private var speechEventSink: FlutterEventSink?
+  private let audioEngine = AVAudioEngine()
+  private var speechRecognizer: SFSpeechRecognizer?
+  private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+  private var recognitionTask: SFSpeechRecognitionTask?
+  private var lastSpeechLevelEmitAt: TimeInterval = 0
+  private var latestTranscript: String = ""
+  private var activeSpeechOnDevice: Bool = true
+  private var isStoppingSpeech: Bool = false
+
   static func register(with registrar: FlutterPluginRegistrar) {
     let channel = FlutterMethodChannel(
       name: channelName,
       binaryMessenger: registrar.messenger()
     )
+    let speechEventChannel = FlutterEventChannel(
+      name: speechStreamChannelName,
+      binaryMessenger: registrar.messenger()
+    )
     let instance = NativeActionPlugin()
     registrar.addMethodCallDelegate(instance, channel: channel)
+    speechEventChannel.setStreamHandler(instance)
+  }
+
+  func onListen(
+    withArguments arguments: Any?,
+    eventSink events: @escaping FlutterEventSink
+  ) -> FlutterError? {
+    speechEventSink = events
+    return nil
+  }
+
+  func onCancel(withArguments arguments: Any?) -> FlutterError? {
+    speechEventSink = nil
+    return nil
   }
 
   func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
@@ -50,6 +83,21 @@ final class NativeActionPlugin: NSObject, FlutterPlugin, PHPickerViewControllerD
 
     case "pickAndRecognizeText":
       handlePickAndRecognizeText(call: call, result: result)
+
+    case "getSpeechPermissionStatus":
+      result(currentSpeechPermissionString())
+
+    case "requestSpeechPermission":
+      requestSpeechPermission(result: result)
+
+    case "startSpeechListening":
+      handleStartSpeechListening(call: call, result: result)
+
+    case "stopSpeechListening":
+      handleStopSpeechListening(result: result)
+
+    case "cancelSpeechListening":
+      handleCancelSpeechListening(result: result)
 
     default:
       result(FlutterMethodNotImplemented)
@@ -524,5 +572,281 @@ final class NativeActionPlugin: NSObject, FlutterPlugin, PHPickerViewControllerD
       current = presented
     }
     return current
+  }
+
+  // MARK: - M5c Speech Recognition (AVAudioEngine + SFSpeechRecognizer)
+
+  private func emitSpeechEvent(_ payload: [String: Any]) {
+    DispatchQueue.main.async { [weak self] in
+      self?.speechEventSink?(payload)
+    }
+  }
+
+  private func currentMicPermissionState() -> String {
+    if #available(iOS 17.0, *) {
+      switch AVAudioApplication.shared.recordPermission {
+      case .granted: return "granted"
+      case .denied: return "denied"
+      case .undetermined: return "notDetermined"
+      @unknown default: return "denied"
+      }
+    } else {
+      switch AVAudioSession.sharedInstance().recordPermission {
+      case .granted: return "granted"
+      case .denied: return "denied"
+      case .undetermined: return "notDetermined"
+      @unknown default: return "denied"
+      }
+    }
+  }
+
+  private func currentSpeechAuthState() -> String {
+    switch SFSpeechRecognizer.authorizationStatus() {
+    case .authorized: return "granted"
+    case .notDetermined: return "notDetermined"
+    case .denied: return "denied"
+    case .restricted: return "restricted"
+    @unknown default: return "denied"
+    }
+  }
+
+  private func currentSpeechPermissionString() -> String {
+    let mic = currentMicPermissionState()
+    let speech = currentSpeechAuthState()
+    if mic == "granted" && speech == "granted" {
+      return "granted"
+    }
+    if speech == "restricted" {
+      return "restricted"
+    }
+    if mic == "denied" || speech == "denied" {
+      return "denied"
+    }
+    return "notDetermined"
+  }
+
+  private func requestSpeechPermission(result: @escaping FlutterResult) {
+    let requestSpeechAuth = { [weak self] in
+      SFSpeechRecognizer.requestAuthorization { _ in
+        DispatchQueue.main.async {
+          result(self?.currentSpeechPermissionString() ?? "denied")
+        }
+      }
+    }
+
+    if #available(iOS 17.0, *) {
+      AVAudioApplication.requestRecordPermission { granted in
+        if granted {
+          requestSpeechAuth()
+        } else {
+          DispatchQueue.main.async {
+            result("denied")
+          }
+        }
+      }
+    } else {
+      AVAudioSession.sharedInstance().requestRecordPermission { granted in
+        if granted {
+          requestSpeechAuth()
+        } else {
+          DispatchQueue.main.async {
+            result("denied")
+          }
+        }
+      }
+    }
+  }
+
+  private func handleStartSpeechListening(call: FlutterMethodCall, result: @escaping FlutterResult) {
+    guard currentSpeechPermissionString() == "granted" else {
+      result(
+        FlutterError(
+          code: "PERMISSION_DENIED",
+          message: "未开启麦克风或语音识别权限，请前往系统设置开启。",
+          details: nil
+        )
+      )
+      return
+    }
+
+    let args = call.arguments as? [String: Any] ?? [:]
+    let localeId = (args["locale"] as? String) ?? "zh-CN"
+    let preferOnDevice = (args["preferOnDevice"] as? Bool) ?? true
+    let requireOnDeviceOnly = (args["requireOnDeviceOnly"] as? Bool) ?? false
+
+    cleanupSpeechSession()
+
+    guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: localeId)),
+      recognizer.isAvailable
+    else {
+      result(
+        FlutterError(
+          code: "RECOGNIZER_UNAVAILABLE",
+          message: "系统语音识别器当前不可用，请稍后重试。",
+          details: nil
+        )
+      )
+      return
+    }
+
+    let supportsOnDevice = recognizer.supportsOnDeviceRecognition
+    if requireOnDeviceOnly && !supportsOnDevice {
+      result(
+        FlutterError(
+          code: "ON_DEVICE_UNAVAILABLE",
+          message: "当前设备未下载离线中文语音包，仅本地隐私模式已阻止上传语音到云端。",
+          details: nil
+        )
+      )
+      return
+    }
+
+    let useOnDevice = requireOnDeviceOnly || (preferOnDevice && supportsOnDevice)
+    speechRecognizer = recognizer
+    activeSpeechOnDevice = useOnDevice
+    latestTranscript = ""
+    isStoppingSpeech = false
+
+    let audioSession = AVAudioSession.sharedInstance()
+    do {
+      try audioSession.setCategory(.record, mode: .measurement, options: [.duckOthers])
+      try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
+    } catch {
+      result(
+        FlutterError(
+          code: "AUDIO_SESSION_FAILED",
+          message: "初始化麦克风音频会话失败：\(error.localizedDescription)",
+          details: nil
+        )
+      )
+      return
+    }
+
+    let request = SFSpeechAudioBufferRecognitionRequest()
+    request.shouldReportPartialResults = true
+    if useOnDevice {
+      request.requiresOnDeviceRecognition = true
+    }
+    recognitionRequest = request
+
+    let inputNode = audioEngine.inputNode
+    let recordingFormat = inputNode.outputFormat(forBus: 0)
+    inputNode.removeTap(onBus: 0)
+    inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { [weak self] buffer, _ in
+      guard let self else { return }
+      self.recognitionRequest?.append(buffer)
+      self.emitNormalizedAudioLevel(from: buffer)
+    }
+
+    audioEngine.prepare()
+    do {
+      try audioEngine.start()
+    } catch {
+      cleanupSpeechSession()
+      result(
+        FlutterError(
+          code: "AUDIO_ENGINE_FAILED",
+          message: "启动麦克风采集失败：\(error.localizedDescription)",
+          details: nil
+        )
+      )
+      return
+    }
+
+    recognitionTask = recognizer.recognitionTask(with: request) { [weak self] speechResult, error in
+      guard let self else { return }
+      if let speechResult {
+        let text = speechResult.bestTranscription.formattedString
+        self.latestTranscript = text
+        if speechResult.isFinal {
+          self.cleanupSpeechSession()
+          self.emitSpeechEvent(["type": "final", "text": text])
+          self.emitSpeechEvent(["type": "status", "state": "idle", "onDevice": self.activeSpeechOnDevice])
+          return
+        } else {
+          self.emitSpeechEvent(["type": "partial", "text": text])
+        }
+      }
+
+      if let error {
+        let textSnapshot = self.latestTranscript
+        let stopping = self.isStoppingSpeech
+        self.cleanupSpeechSession()
+        if stopping && !textSnapshot.isEmpty {
+          self.emitSpeechEvent(["type": "final", "text": textSnapshot])
+        } else if !stopping {
+          self.emitSpeechEvent([
+            "type": "error",
+            "code": "RECOGNITION_FAILED",
+            "message": "语音识别中断：\(error.localizedDescription)",
+          ])
+        }
+        self.emitSpeechEvent(["type": "status", "state": "idle", "onDevice": self.activeSpeechOnDevice])
+      }
+    }
+
+    emitSpeechEvent(["type": "status", "state": "listening", "onDevice": useOnDevice])
+    result(["started": true, "onDevice": useOnDevice])
+  }
+
+  private func handleStopSpeechListening(result: @escaping FlutterResult) {
+    isStoppingSpeech = true
+    if audioEngine.isRunning {
+      audioEngine.stop()
+      audioEngine.inputNode.removeTap(onBus: 0)
+    }
+    recognitionRequest?.endAudio()
+    result(["stopped": true])
+
+    // 兜底：若 1.2s 内未收到 isFinal，则把最新转写作为 final 发出并清理会话
+    let snapshot = latestTranscript
+    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+      guard let self, self.recognitionTask != nil else { return }
+      self.cleanupSpeechSession()
+      if !snapshot.isEmpty {
+        self.emitSpeechEvent(["type": "final", "text": snapshot])
+      }
+      self.emitSpeechEvent(["type": "status", "state": "idle", "onDevice": self.activeSpeechOnDevice])
+    }
+  }
+
+  private func handleCancelSpeechListening(result: @escaping FlutterResult) {
+    isStoppingSpeech = true
+    latestTranscript = ""
+    cleanupSpeechSession()
+    emitSpeechEvent(["type": "status", "state": "idle", "onDevice": activeSpeechOnDevice])
+    result(["cancelled": true])
+  }
+
+  private func cleanupSpeechSession() {
+    if audioEngine.isRunning {
+      audioEngine.stop()
+    }
+    audioEngine.inputNode.removeTap(onBus: 0)
+    recognitionRequest?.endAudio()
+    recognitionRequest = nil
+    recognitionTask?.cancel()
+    recognitionTask = nil
+    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+  }
+
+  private func emitNormalizedAudioLevel(from buffer: AVAudioPCMBuffer) {
+    let now = Date().timeIntervalSince1970
+    guard now - lastSpeechLevelEmitAt >= 0.065 else { return }
+    guard let channelData = buffer.floatChannelData?[0] else { return }
+    let frameLen = Int(buffer.frameLength)
+    guard frameLen > 0 else { return }
+
+    var sumSq: Float = 0
+    for i in 0..<frameLen {
+      let s = channelData[i]
+      sumSq += s * s
+    }
+    let rms = sqrt(sumSq / Float(frameLen))
+    let db = 20.0 * log10(max(rms, 1e-6))
+    // 将 -55dB ~ -8dB 线性映射到 0.0 ~ 1.0
+    let normalized = max(0.0, min(1.0, (Double(db) + 55.0) / 47.0))
+    lastSpeechLevelEmitAt = now
+    emitSpeechEvent(["type": "level", "level": normalized])
   }
 }

@@ -6,6 +6,8 @@ import '../models/calendar_event.dart';
 import '../models/local_model_info.dart';
 import '../providers/calendar_provider.dart';
 import '../providers/settings_provider.dart';
+import '../providers/speech_provider.dart';
+import '../services/speech_repository.dart';
 
 class SettingsPage extends ConsumerWidget {
   const SettingsPage({super.key});
@@ -129,33 +131,68 @@ class _PermissionsCard extends ConsumerWidget {
     final calState = ref.watch(calendarProvider);
     final notifier = ref.read(calendarProvider.notifier);
     final status = calState.permissionStatus;
+    final speechState = ref.watch(speechProvider);
+    final speechNotifier = ref.read(speechProvider.notifier);
+    final speechStatus = speechState.permissionStatus;
     final colors = Theme.of(context).colorScheme;
 
     return Card(
-      child: ListTile(
-        leading: Icon(
-          Icons.calendar_month_outlined,
-          color: status.isGranted ? colors.primary : colors.onSurfaceVariant,
-        ),
-        title: const Text('系统日历（iOS EventKit）'),
-        subtitle: Text(status.displayLabel),
-        trailing: switch (status) {
-          CalendarPermissionStatus.granted => IconButton(
-            tooltip: '刷新状态',
-            icon: const Icon(Icons.refresh_rounded),
-            onPressed: () => notifier.refresh(),
+      child: Column(
+        children: [
+          ListTile(
+            leading: Icon(
+              Icons.calendar_month_outlined,
+              color: status.isGranted ? colors.primary : colors.onSurfaceVariant,
+            ),
+            title: const Text('系统日历（iOS EventKit）'),
+            subtitle: Text(status.displayLabel),
+            trailing: switch (status) {
+              CalendarPermissionStatus.granted => IconButton(
+                tooltip: '刷新状态',
+                icon: const Icon(Icons.refresh_rounded),
+                onPressed: () => notifier.refresh(),
+              ),
+              CalendarPermissionStatus.notDetermined => FilledButton.tonal(
+                onPressed: () => notifier.requestPermissionAndRefresh(),
+                child: const Text('去授权'),
+              ),
+              CalendarPermissionStatus.denied ||
+              CalendarPermissionStatus.restricted => TextButton(
+                onPressed: () => notifier.openSystemSettings(),
+                child: const Text('去设置'),
+              ),
+              CalendarPermissionStatus.unsupported => const SizedBox.shrink(),
+            },
           ),
-          CalendarPermissionStatus.notDetermined => FilledButton.tonal(
-            onPressed: () => notifier.requestPermissionAndRefresh(),
-            child: const Text('去授权'),
+          const Divider(height: 1),
+          ListTile(
+            leading: Icon(
+              Icons.mic_none_rounded,
+              color: speechStatus.isGranted
+                  ? colors.primary
+                  : colors.onSurfaceVariant,
+            ),
+            title: const Text('语音识别与麦克风（iOS Speech）'),
+            subtitle: Text(speechStatus.displayLabel),
+            trailing: switch (speechStatus) {
+              SpeechPermissionStatus.granted => IconButton(
+                tooltip: '刷新状态',
+                icon: const Icon(Icons.refresh_rounded),
+                onPressed: () => speechNotifier.refreshPermission(),
+              ),
+              SpeechPermissionStatus.notDetermined => FilledButton.tonal(
+                onPressed: () => speechNotifier.requestPermission(),
+                child: const Text('去授权'),
+              ),
+              SpeechPermissionStatus.denied ||
+              SpeechPermissionStatus.restricted => TextButton(
+                onPressed: () => speechNotifier.openSystemSettings(),
+                child: const Text('去设置'),
+              ),
+              SpeechPermissionStatus.unsupported => const SizedBox.shrink(),
+            },
           ),
-          CalendarPermissionStatus.denied ||
-          CalendarPermissionStatus.restricted => TextButton(
-            onPressed: () => notifier.openSystemSettings(),
-            child: const Text('去设置'),
-          ),
-          CalendarPermissionStatus.unsupported => const SizedBox.shrink(),
-        },
+        ],
       ),
     );
   }
