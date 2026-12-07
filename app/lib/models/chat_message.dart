@@ -1,4 +1,5 @@
 import '../services/morning_brief_analyzer.dart';
+import '../services/multi_action_parser.dart';
 import '../services/ocr_schedule_parser.dart';
 import 'chat_event.dart';
 import 'private_note.dart';
@@ -76,6 +77,7 @@ class ChatMessage {
     this.pendingApproval,
     this.screenshotDraft,
     this.morningBrief,
+    this.multiActionBundle,
   });
 
   final String id;
@@ -113,6 +115,9 @@ class ChatMessage {
   /// M4e：确定性排雷的今日晨间简报卡片。
   final MorningBriefReport? morningBrief;
 
+  /// M6c：跨系统日历 + 提醒事项 + 长期记忆一键落地组合行动卡。
+  final MultiActionBundleState? multiActionBundle;
+
   ChatMessage copyWith({
     String? text,
     List<ToolCallRecord>? toolCalls,
@@ -130,6 +135,7 @@ class ChatMessage {
     PendingApprovalState? pendingApproval,
     ScreenshotDraftState? screenshotDraft,
     MorningBriefReport? morningBrief,
+    MultiActionBundleState? multiActionBundle,
   }) {
     return ChatMessage(
       id: id,
@@ -150,6 +156,7 @@ class ChatMessage {
       pendingApproval: pendingApproval ?? this.pendingApproval,
       screenshotDraft: screenshotDraft ?? this.screenshotDraft,
       morningBrief: morningBrief ?? this.morningBrief,
+      multiActionBundle: multiActionBundle ?? this.multiActionBundle,
     );
   }
 }

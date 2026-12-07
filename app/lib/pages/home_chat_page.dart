@@ -17,6 +17,7 @@ import '../services/message_display_sanitizer.dart';
 import '../services/morning_brief_analyzer.dart';
 import '../services/ocr_schedule_parser.dart';
 import '../widgets/markdown_message_text.dart';
+import '../widgets/multi_action_bundle_card.dart';
 import '../widgets/pilot_avatar_widget.dart';
 import '../widgets/today_overview_panel.dart';
 import 'notes_page.dart';
@@ -543,15 +544,48 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage>
                                 title: title,
                                 location: location,
                               ),
-                          onSaveScreenshotCalendar: () => ref
+                          onSaveScreenshotCalendar: (alsoReminder) => ref
                               .read(chatProvider.notifier)
-                              .saveScreenshotDraftToCalendar(msg.id),
+                              .saveScreenshotDraftToCalendar(
+                                msg.id,
+                                alsoCreateReminder: alsoReminder,
+                              ),
                           onSaveScreenshotNote: () => ref
                               .read(chatProvider.notifier)
                               .saveScreenshotDraftToNote(msg.id),
                           onOpenCalendarSettings: () => ref
                               .read(chatProvider.notifier)
                               .openCalendarSystemSettings(),
+                          onToggleBundleCalendar: (i, sel) => ref
+                              .read(chatProvider.notifier)
+                              .toggleMultiActionSelection(
+                                msg.id,
+                                calendarIndex: i,
+                                selected: sel,
+                              ),
+                          onToggleBundleReminder: (i, sel) => ref
+                              .read(chatProvider.notifier)
+                              .toggleMultiActionSelection(
+                                msg.id,
+                                reminderIndex: i,
+                                selected: sel,
+                              ),
+                          onToggleBundleMemory: (i, sel) => ref
+                              .read(chatProvider.notifier)
+                              .toggleMultiActionSelection(
+                                msg.id,
+                                memoryIndex: i,
+                                selected: sel,
+                              ),
+                          onExecuteBundle: () => ref
+                              .read(chatProvider.notifier)
+                              .executeMultiActionBundle(msg.id),
+                          onSnoozeBriefReminder: (remId) => ref
+                              .read(chatProvider.notifier)
+                              .snoozeBriefReminder(msg.id, remId),
+                          onCompleteBriefReminder: (remId) => ref
+                              .read(chatProvider.notifier)
+                              .completeBriefReminder(msg.id, remId),
                         );
                       },
                     ),
@@ -756,6 +790,12 @@ class _MessageBubble extends StatelessWidget {
     required this.onSaveScreenshotCalendar,
     required this.onSaveScreenshotNote,
     required this.onOpenCalendarSettings,
+    required this.onToggleBundleCalendar,
+    required this.onToggleBundleReminder,
+    required this.onToggleBundleMemory,
+    required this.onExecuteBundle,
+    required this.onSnoozeBriefReminder,
+    required this.onCompleteBriefReminder,
   });
 
   final ChatMessage message;
@@ -763,9 +803,15 @@ class _MessageBubble extends StatelessWidget {
   final VoidCallback onSaveNoteDraft;
   final ValueChanged<bool> onApprovalDecision;
   final void Function(String title, String location) onScreenshotDraftEdit;
-  final VoidCallback onSaveScreenshotCalendar;
+  final ValueChanged<bool> onSaveScreenshotCalendar;
   final VoidCallback onSaveScreenshotNote;
   final VoidCallback onOpenCalendarSettings;
+  final void Function(int index, bool selected) onToggleBundleCalendar;
+  final void Function(int index, bool selected) onToggleBundleReminder;
+  final void Function(int index, bool selected) onToggleBundleMemory;
+  final VoidCallback onExecuteBundle;
+  final ValueChanged<String> onSnoozeBriefReminder;
+  final ValueChanged<String> onCompleteBriefReminder;
 
   @override
   Widget build(BuildContext context) {
@@ -859,7 +905,19 @@ class _MessageBubble extends StatelessWidget {
                 ),
               ),
             if (!isUser && message.morningBrief != null)
-              _MorningBriefCard(report: message.morningBrief!),
+              _MorningBriefCard(
+                report: message.morningBrief!,
+                onSnoozeReminder: onSnoozeBriefReminder,
+                onCompleteReminder: onCompleteBriefReminder,
+              ),
+            if (!isUser && message.multiActionBundle != null)
+              MultiActionBundleCard(
+                bundle: message.multiActionBundle!,
+                onToggleCalendar: onToggleBundleCalendar,
+                onToggleReminder: onToggleBundleReminder,
+                onToggleMemory: onToggleBundleMemory,
+                onExecuteAll: onExecuteBundle,
+              ),
             if (!isUser && message.pendingApproval != null)
               _ApprovalActionCard(
                 approval: message.pendingApproval!,
@@ -1157,7 +1215,7 @@ class _ScreenshotDraftCard extends StatefulWidget {
 
   final ScreenshotDraftState draft;
   final void Function(String title, String location) onChanged;
-  final VoidCallback onSaveCalendar;
+  final ValueChanged<bool> onSaveCalendar;
   final VoidCallback onSaveNote;
   final VoidCallback onOpenSettings;
 
@@ -1173,6 +1231,7 @@ class _ScreenshotDraftCardState extends State<_ScreenshotDraftCard> {
     text: widget.draft.location ?? '',
   );
   bool _showRawText = false;
+  bool _alsoCreateReminder = false;
 
   static String _hm(DateTime dt) =>
       '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
@@ -1359,7 +1418,36 @@ class _ScreenshotDraftCardState extends State<_ScreenshotDraftCard> {
                 style: TextStyle(fontSize: 11, color: colors.primary),
               ),
             ),
-          const SizedBox(height: 8),
+          if (!draft.isCalendarSaved)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: GestureDetector(
+                onTap: () =>
+                    setState(() => _alsoCreateReminder = !_alsoCreateReminder),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    SizedBox(
+                      width: 22,
+                      height: 22,
+                      child: Checkbox(
+                        value: _alsoCreateReminder,
+                        visualDensity: VisualDensity.compact,
+                        onChanged: (v) => setState(
+                          () => _alsoCreateReminder = v ?? false,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    const Text(
+                      '同步创建提前 30 分钟行前提醒事项',
+                      style: TextStyle(fontSize: 12),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          const SizedBox(height: 6),
           Wrap(
             spacing: 8,
             runSpacing: 6,
@@ -1376,7 +1464,7 @@ class _ScreenshotDraftCardState extends State<_ScreenshotDraftCard> {
                 Text('已写入系统日历', style: TextStyle(fontSize: 12, color: colors.primary))
               else
                 FilledButton(
-                  onPressed: widget.onSaveCalendar,
+                  onPressed: () => widget.onSaveCalendar(_alsoCreateReminder),
                   child: const Text('写入日历'),
                 ),
             ],
@@ -1389,9 +1477,15 @@ class _ScreenshotDraftCardState extends State<_ScreenshotDraftCard> {
 
 /// M4e：确定性今日晨间简报卡（顶部红标撞车 + 蓝标带伞 + 真实今日日程时间轴）。
 class _MorningBriefCard extends StatelessWidget {
-  const _MorningBriefCard({required this.report});
+  const _MorningBriefCard({
+    required this.report,
+    required this.onSnoozeReminder,
+    required this.onCompleteReminder,
+  });
 
   final MorningBriefReport report;
+  final ValueChanged<String> onSnoozeReminder;
+  final ValueChanged<String> onCompleteReminder;
 
   static String _hm(DateTime dt) =>
       '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
@@ -1505,6 +1599,62 @@ class _MorningBriefCard extends StatelessWidget {
                   ],
                 ),
               ),
+          ],
+          if (report.overdueReminders.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(8),
+              decoration: BoxDecoration(
+                color: const Color(0xFFFEF3C7).withValues(alpha: 0.55),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(
+                  color: const Color(0xFFF59E0B).withValues(alpha: 0.45),
+                ),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    '⏰ 拖延/过期提醒待处理',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      color: Color(0xFFB45309),
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  for (final r in report.overdueReminders)
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            r.title,
+                            style: const TextStyle(fontSize: 12.5),
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                        TextButton(
+                          onPressed: () => onSnoozeReminder(r.reminderId),
+                          style: TextButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(horizontal: 6),
+                          ),
+                          child: const Text('顺延明天', style: TextStyle(fontSize: 11.5)),
+                        ),
+                        TextButton(
+                          onPressed: () => onCompleteReminder(r.reminderId),
+                          style: TextButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(horizontal: 6),
+                          ),
+                          child: const Text('完成', style: TextStyle(fontSize: 11.5)),
+                        ),
+                      ],
+                    ),
+                ],
+              ),
+            ),
           ],
           const SizedBox(height: 6),
           Text(

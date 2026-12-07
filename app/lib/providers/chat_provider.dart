@@ -8,6 +8,7 @@ import '../models/chat_event.dart';
 import '../models/chat_message.dart';
 import '../models/local_model_info.dart';
 import '../models/private_note.dart';
+import '../models/reminder_item.dart';
 import '../models/user_memory.dart';
 import '../services/brief_weather_client.dart';
 import '../services/chat_engine.dart';
@@ -16,6 +17,7 @@ import '../services/hybrid_router.dart';
 import '../services/hybrid_router_engine.dart';
 import '../services/local_llm_chat_engine.dart';
 import '../services/morning_brief_analyzer.dart';
+import '../services/multi_action_parser.dart';
 import '../services/ocr_analyzer_client.dart';
 import '../services/ocr_repository.dart';
 import '../services/ocr_schedule_parser.dart';
@@ -459,8 +461,20 @@ class ChatNotifier extends Notifier<ChatState> {
         :final ttftMs,
         :final tokensPerSecond,
       ):
+        final existingEvents = ref.read(calendarProvider).events;
         _updateMessage(assistantId, (msg) {
-          final draft = NoteDraft.tryExtractFromText(msg.text);
+          final bundle =
+              MultiActionParser.tryExtractFromAssistantJson(
+                msg.text,
+                existingEvents: existingEvents,
+              ) ??
+              MultiActionParser.tryParseFromUserText(
+                originalPrompt,
+                existingEvents: existingEvents,
+              );
+          final draft = bundle == null
+              ? NoteDraft.tryExtractFromText(msg.text)
+              : null;
           return msg.copyWith(
             source: source,
             latencyMs: latencyMs,
@@ -468,6 +482,7 @@ class ChatNotifier extends Notifier<ChatState> {
             tokensPerSecond: tokensPerSecond,
             isStreaming: false,
             noteDraft: draft,
+            multiActionBundle: bundle,
           );
         });
         state = state.copyWith(
@@ -695,6 +710,11 @@ class ChatNotifier extends Notifier<ChatState> {
       weatherReason = weatherRes.failureReason;
     }
 
+    // 聚合未完成与已过期系统提醒事项（直接读取已同步的 reminderProvider 状态，零额外延迟）
+    final remState = ref.read(reminderProvider);
+    final pendingReminders = remState.pendingItems;
+    final overdueReminders = remState.overdueItems;
+
     final report = MorningBriefAnalyzer.analyze(
       date: dayStart,
       events: todayEvents,
@@ -702,6 +722,8 @@ class ChatNotifier extends Notifier<ChatState> {
       weatherUnavailableReason: weatherReason,
       pendingNotesCount: pendingNotesCount,
       calendarGranted: calendarGranted,
+      overdueReminders: overdueReminders,
+      pendingReminders: pendingReminders,
     );
     sw.stop();
 
@@ -961,7 +983,10 @@ class ChatNotifier extends Notifier<ChatState> {
     await ref.read(calendarProvider.notifier).openSystemSettings();
   }
 
-  Future<void> saveScreenshotDraftToCalendar(String messageId) async {
+  Future<void> saveScreenshotDraftToCalendar(
+    String messageId, {
+    bool alsoCreateReminder = false,
+  }) async {
     final target = state.messages.where((m) => m.id == messageId).firstOrNull;
     final draft = target?.screenshotDraft;
     if (draft == null || draft.isCalendarSaved) return;
@@ -1005,6 +1030,28 @@ class ChatNotifier extends Notifier<ChatState> {
         idempotencyKey: 'ocr_cal_$messageId',
       );
       unawaited(ref.read(calendarProvider.notifier).refresh());
+
+      // M6c 场景 2：勾选后一步同步写入提前 30 分钟行前提醒事项
+      if (alsoCreateReminder) {
+        try {
+          final remRepo = ref.read(reminderRepositoryProvider);
+          var remPerm = await remRepo.getPermissionStatus();
+          if (remPerm == ReminderPermissionStatus.notDetermined) {
+            remPerm = await remRepo.requestPermission();
+          }
+          if (remPerm.isGranted) {
+            await remRepo.createReminder(
+              ReminderDraft(
+                title: '行前提醒：${draft.title}',
+                dueDate: draft.start.subtract(const Duration(minutes: 30)),
+                notes: draft.location,
+              ),
+              idempotencyKey: 'ocr_rem_$messageId',
+            );
+            unawaited(ref.read(reminderProvider.notifier).refresh());
+          }
+        } catch (_) {}
+      }
 
       // 同步沉淀长期记忆，越用越懂用户
       var savedMemCount = 0;
@@ -1071,6 +1118,180 @@ class ChatNotifier extends Notifier<ChatState> {
         screenshotDraft: draft.copyWith(isNoteSaved: true),
       ),
     );
+  }
+
+  /// M6c 场景 1：勾选或取消组合行动卡中的单项。
+  void toggleMultiActionSelection(
+    String messageId, {
+    int? calendarIndex,
+    int? reminderIndex,
+    int? memoryIndex,
+    required bool selected,
+  }) {
+    _updateMessage(messageId, (msg) {
+      final b = msg.multiActionBundle;
+      if (b == null) return msg;
+      final cals = [...b.calendarEvents];
+      final rems = [...b.reminders];
+      final mems = [...b.memories];
+      if (calendarIndex != null && calendarIndex < cals.length) {
+        cals[calendarIndex] = cals[calendarIndex].copyWith(selected: selected);
+      }
+      if (reminderIndex != null && reminderIndex < rems.length) {
+        rems[reminderIndex] = rems[reminderIndex].copyWith(selected: selected);
+      }
+      if (memoryIndex != null && memoryIndex < mems.length) {
+        mems[memoryIndex] = mems[memoryIndex].copyWith(selected: selected);
+      }
+      return msg.copyWith(
+        multiActionBundle: b.copyWith(
+          calendarEvents: cals,
+          reminders: rems,
+          memories: mems,
+        ),
+      );
+    });
+  }
+
+  /// M6c 场景 1：一键把组合行动卡中勾选的日程 + 提醒事项 + 长期记忆并行幂等落地。
+  Future<void> executeMultiActionBundle(String messageId) async {
+    final target = state.messages.where((m) => m.id == messageId).firstOrNull;
+    final bundle = target?.multiActionBundle;
+    if (bundle == null || bundle.isExecuting || bundle.allSelectedSaved) return;
+
+    _updateMessage(
+      messageId,
+      (msg) => msg.copyWith(
+        multiActionBundle: bundle.copyWith(
+          isExecuting: true,
+          clearFeedback: true,
+        ),
+      ),
+    );
+
+    final cals = [...bundle.calendarEvents];
+    final rems = [...bundle.reminders];
+    final mems = [...bundle.memories];
+    final errors = <String>[];
+
+    // 1. 写入系统日历
+    final calRepo = ref.read(calendarRepositoryProvider);
+    for (var i = 0; i < cals.length; i++) {
+      final item = cals[i];
+      if (!item.selected || item.isSaved) continue;
+      try {
+        var perm = await calRepo.getPermissionStatus();
+        if (perm == CalendarPermissionStatus.notDetermined) {
+          perm = await calRepo.requestPermission();
+        }
+        if (!perm.isGranted) {
+          errors.add('日历未授权');
+          break;
+        }
+        await calRepo.createEvent(
+          item.toDraft(),
+          idempotencyKey: 'bundle_cal_${messageId}_$i',
+        );
+        cals[i] = item.copyWith(isSaved: true);
+      } catch (e) {
+        errors.add('日程写入失败：$e');
+      }
+    }
+
+    // 2. 写入系统提醒事项
+    final remRepo = ref.read(reminderRepositoryProvider);
+    for (var i = 0; i < rems.length; i++) {
+      final item = rems[i];
+      if (!item.selected || item.isSaved) continue;
+      try {
+        var perm = await remRepo.getPermissionStatus();
+        if (perm == ReminderPermissionStatus.notDetermined) {
+          perm = await remRepo.requestPermission();
+        }
+        if (!perm.isGranted) {
+          errors.add('提醒事项未授权');
+          break;
+        }
+        await remRepo.createReminder(
+          item.toDraft(),
+          idempotencyKey: 'bundle_rem_${messageId}_$i',
+        );
+        rems[i] = item.copyWith(isSaved: true);
+      } catch (e) {
+        errors.add('提醒写入失败：$e');
+      }
+    }
+
+    // 3. 写入长期记忆（隐私标记自动走本地不外发）
+    final memRepo = ref.read(memoryRepositoryProvider);
+    for (var i = 0; i < mems.length; i++) {
+      final item = mems[i];
+      if (!item.selected || item.isSaved) continue;
+      try {
+        await memRepo.upsertMemory(item.toExtracted());
+        mems[i] = item.copyWith(isSaved: true);
+      } catch (e) {
+        errors.add('记忆写入失败：$e');
+      }
+    }
+
+    unawaited(ref.read(calendarProvider.notifier).refresh());
+    unawaited(ref.read(reminderProvider.notifier).refresh());
+    unawaited(ref.read(memoryProvider.notifier).loadMemories());
+
+    _updateMessage(
+      messageId,
+      (msg) => msg.copyWith(
+        multiActionBundle: bundle.copyWith(
+          calendarEvents: cals,
+          reminders: rems,
+          memories: mems,
+          isExecuting: false,
+          feedbackMessage: errors.isEmpty ? null : errors.join('；'),
+          clearFeedback: errors.isEmpty,
+        ),
+      ),
+    );
+  }
+
+  /// M6c 场景 3：在晨间简报卡内一键顺延过期提醒至明天 09:00。
+  Future<void> snoozeBriefReminder(String messageId, String reminderId) async {
+    await ref.read(reminderProvider.notifier).snoozeToTomorrow(reminderId);
+    _updateMessage(messageId, (msg) {
+      final brief = msg.morningBrief;
+      if (brief == null) return msg;
+      return msg.copyWith(
+        morningBrief: brief.copyWith(
+          overdueReminders: brief.overdueReminders
+              .where((r) => r.reminderId != reminderId)
+              .toList(growable: false),
+        ),
+      );
+    });
+  }
+
+  /// M6c 场景 3：在晨间简报卡内一键勾选完成提醒。
+  Future<void> completeBriefReminder(
+    String messageId,
+    String reminderId,
+  ) async {
+    await ref
+        .read(reminderProvider.notifier)
+        .toggleCompleted(reminderId, completed: true);
+    _updateMessage(messageId, (msg) {
+      final brief = msg.morningBrief;
+      if (brief == null) return msg;
+      return msg.copyWith(
+        morningBrief: brief.copyWith(
+          overdueReminders: brief.overdueReminders
+              .where((r) => r.reminderId != reminderId)
+              .toList(growable: false),
+          pendingReminders: brief.pendingReminders
+              .where((r) => r.reminderId != reminderId)
+              .toList(growable: false),
+        ),
+      );
+    });
   }
 
   /// ADR-2A：用户点击对话流里的「存入私人备忘」确认卡片后写入本地 SQLite。

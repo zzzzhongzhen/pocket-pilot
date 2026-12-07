@@ -1,4 +1,5 @@
 import '../models/calendar_event.dart';
+import '../models/reminder_item.dart';
 
 /// 精确日程撞车记录（固定区间重叠算法计算，绝不由 LLM 猜测）。
 class CalendarConflict {
@@ -202,6 +203,8 @@ class MorningBriefReport {
     required this.pendingNotesCount,
     required this.calendarGranted,
     required this.summaryText,
+    this.overdueReminders = const [],
+    this.pendingReminders = const [],
   });
 
   final DateTime date;
@@ -213,6 +216,27 @@ class MorningBriefReport {
   final int pendingNotesCount;
   final bool calendarGranted;
   final String summaryText;
+  final List<ReminderItem> overdueReminders;
+  final List<ReminderItem> pendingReminders;
+
+  MorningBriefReport copyWith({
+    List<ReminderItem>? overdueReminders,
+    List<ReminderItem>? pendingReminders,
+  }) {
+    return MorningBriefReport(
+      date: date,
+      events: events,
+      conflicts: conflicts,
+      tightTransitions: tightTransitions,
+      weatherAdvisory: weatherAdvisory,
+      weatherUnavailableReason: weatherUnavailableReason,
+      pendingNotesCount: pendingNotesCount,
+      calendarGranted: calendarGranted,
+      summaryText: summaryText,
+      overdueReminders: overdueReminders ?? this.overdueReminders,
+      pendingReminders: pendingReminders ?? this.pendingReminders,
+    );
+  }
 }
 
 class MorningBriefAnalyzer {
@@ -225,6 +249,8 @@ class MorningBriefAnalyzer {
     String? weatherUnavailableReason,
     required int pendingNotesCount,
     bool calendarGranted = true,
+    List<ReminderItem> overdueReminders = const [],
+    List<ReminderItem> pendingReminders = const [],
   }) {
     final sorted = List<CalendarEventItem>.from(events)
       ..sort((a, b) => a.start.compareTo(b.start));
@@ -258,6 +284,10 @@ class MorningBriefAnalyzer {
       buf.write(' $fallbackWeatherNote。');
     }
 
+    if (overdueReminders.isNotEmpty) {
+      buf.write(' 还有 ${overdueReminders.length} 条已过期提醒待处理，可直接在下方一键顺延或完成。');
+    }
+
     if (pendingNotesCount > 0) {
       buf.write(' 本地还有 $pendingNotesCount 条私人备忘可按需复核。');
     }
@@ -272,6 +302,8 @@ class MorningBriefAnalyzer {
       pendingNotesCount: pendingNotesCount,
       calendarGranted: calendarGranted,
       summaryText: buf.toString().trim(),
+      overdueReminders: overdueReminders,
+      pendingReminders: pendingReminders,
     );
   }
 }
