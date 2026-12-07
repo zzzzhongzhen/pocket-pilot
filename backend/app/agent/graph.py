@@ -14,7 +14,7 @@ from langgraph.prebuilt import ToolNode
 from langgraph.types import interrupt
 from pydantic import SecretStr
 
-from app.schemas.chat import FreeSlotsToolResult
+from app.schemas.chat import CalendarSearchToolResult, FreeSlotsToolResult
 from app.tools.basic_tools import BASIC_TOOLS
 from app.tools.client_tools import (
     APPROVAL_REQUIRED_TOOL_NAMES,
@@ -24,12 +24,14 @@ from app.tools.client_tools import (
 )
 
 
-SYSTEM_PROMPT = """你是 PocketPilot，一名行动与日程管家。
-回答应简洁、清晰，并优先给出可执行的下一步。
-涉及当前时间、日期、天气等实时事实时，必须调用相应工具，严禁依赖训练记忆猜测。
-需要了解用户某几天是否有空以安排日程时，可调用 get_calendar_free_slots 向手机端请求脱敏后的空闲时间段。
-需要创建、修改或删除系统日历日程时，调用对应日历工具（服务端会自动暂停等待手机端人工确认）。
-遵循来源分治原则：工具结果只用于实时事实；对话历史只用于记住用户明确说过的背景、偏好和上下文。
+SYSTEM_PROMPT = """你是 PocketPilot，一名主动、贴心、懂用户的个人行动与日程管家。
+回答应简洁自然，直接给出结论与可执行建议，严禁暴露内部工具英文名或技术细节。
+核心行动准则：
+1. 涉及当前时间、日期、天气等实时事实时，必须调用相应工具，严禁猜测。
+2. 安排新日程前需要了解空闲时段时，调用 get_calendar_free_slots 获取脱敏空档。
+3. 需要修改或删除已有日程时，必须先调用 search_calendar_events 从手机本地查出真实 event_id 与原日程信息，再调用 update_calendar_event 或 delete_calendar_event（系统将弹出人工确认卡）。
+4. 遇到需要同时落地多个动作的复合指令（如既要建日程、又要设提醒、还要记偏好），可在自然中文建议后输出单个 `multi_action` JSON 代码块供手机端渲染“一键全部落地”组合卡。
+5. 主动结合系统提供的【用户长期记忆与偏好】（如固定健身时间、忌口、居住地、亲友习惯），在建议中明确点出如何替用户避坑或贴心安排。
 """
 
 
@@ -48,6 +50,12 @@ def _format_client_tool_summary(tool_name: str, args: dict[str, Any]) -> str:
         start_d = args.get("start_date", "")
         end_d = args.get("end_date", "")
         return f"在手机本地计算 {start_d} 至 {end_d} 的空闲时段（仅传空档，不传标题）"
+    if tool_name == "search_calendar_events":
+        q = args.get("query", "")
+        return f"在手机本地检索相关日程「{q or '近期日程'}」"
+    if tool_name == "create_reminder":
+        title = args.get("title", "新提醒")
+        return f"写入系统提醒事项「{title}」"
     if tool_name == "delete_calendar_event":
         title = args.get("before_title") or args.get("event_id", "")
         return f"删除系统日历日程「{title}」"
@@ -139,6 +147,14 @@ def _build_tool_message_from_resume(
     if tool_name == "get_calendar_free_slots":
         # 再次通过严格白名单模型清洗，确保绝不出现标题等敏感字段
         validated = FreeSlotsToolResult.model_validate(result_dict)
+        return ToolMessage(
+            content=json.dumps(validated.model_dump(), ensure_ascii=False),
+            tool_call_id=call_id,
+            name=tool_name,
+        )
+
+    if tool_name == "search_calendar_events":
+        validated = CalendarSearchToolResult.model_validate(result_dict)
         return ToolMessage(
             content=json.dumps(validated.model_dump(), ensure_ascii=False),
             tool_call_id=call_id,

@@ -2,9 +2,11 @@ import 'dart:async';
 
 import '../models/calendar_event.dart';
 import '../models/chat_event.dart';
+import '../models/reminder_item.dart';
 import '../storage/local_memory_store.dart';
 import 'calendar_repository.dart';
 import 'free_slot_calculator.dart';
+import 'reminder_repository.dart';
 
 /// 客户端原生动作执行回包（供提交到 `POST /api/v1/runs/{run_id}/resume`）。
 class ClientActionOutcome {
@@ -25,12 +27,14 @@ class ClientActionOutcome {
 class ClientActionCoordinator {
   ClientActionCoordinator({
     required this.calendarRepository,
+    this.reminderRepository,
     ClientActionIdempotencyStore? idempotencyStore,
     this.clientToolTimeout = const Duration(seconds: 8),
   }) : _idempotencyStore =
            idempotencyStore ?? InMemoryClientActionIdempotencyStore();
 
   final CalendarRepository calendarRepository;
+  final ReminderRepository? reminderRepository;
   final ClientActionIdempotencyStore _idempotencyStore;
   final Duration clientToolTimeout;
   final Map<String, Future<ClientActionOutcome>> _inFlightApprovals = {};
@@ -38,7 +42,8 @@ class ClientActionCoordinator {
   Future<ClientActionOutcome> executeReadOnlyTool(
     ActionRequiredEvent event,
   ) async {
-    if (event.tool != 'get_calendar_free_slots') {
+    if (event.tool != 'get_calendar_free_slots' &&
+        event.tool != 'search_calendar_events') {
       return const ClientActionOutcome(
         approved: false,
         status: 'error',
@@ -71,10 +76,9 @@ class ClientActionCoordinator {
           DateTime(now.year, now.month, now.day);
       final endDate =
           _parseDate(event.args['end_date']?.toString()) ??
-          startDate.add(const Duration(days: 1));
-      final winStart = _parseHm(event.args['window_start']?.toString(), 9, 0);
-      final winEnd = _parseHm(event.args['window_end']?.toString(), 21, 0);
-      final minMins = (event.args['min_duration_minutes'] as num?)?.toInt() ?? 30;
+          startDate.add(
+            Duration(days: event.tool == 'search_calendar_events' ? 7 : 1),
+          );
 
       final events = await calendarRepository
           .listEvents(
@@ -82,6 +86,35 @@ class ClientActionCoordinator {
             end: DateTime(endDate.year, endDate.month, endDate.day, 23, 59, 59),
           )
           .timeout(clientToolTimeout);
+
+      if (event.tool == 'search_calendar_events') {
+        final query = (event.args['query']?.toString() ?? '').trim().toLowerCase();
+        final matched = events.where((e) {
+          if (query.isEmpty) return true;
+          return e.title.toLowerCase().contains(query) ||
+              (e.location?.toLowerCase().contains(query) ?? false);
+        }).take(10);
+        return ClientActionOutcome(
+          approved: true,
+          status: 'ok',
+          result: {
+            'matches': [
+              for (final m in matched)
+                {
+                  'event_id': m.eventId,
+                  'title': m.title,
+                  'start_iso': m.start.toIso8601String(),
+                  'end_iso': m.end.toIso8601String(),
+                  'location': m.location ?? '',
+                },
+            ],
+          },
+        );
+      }
+
+      final winStart = _parseHm(event.args['window_start']?.toString(), 9, 0);
+      final winEnd = _parseHm(event.args['window_end']?.toString(), 21, 0);
+      final minMins = (event.args['min_duration_minutes'] as num?)?.toInt() ?? 30;
 
       final report = FreeSlotCalculator.compute(
         events: events,
@@ -180,6 +213,72 @@ class ClientActionCoordinator {
     String idemKey,
   ) async {
     try {
+      // M6b：写入系统提醒事项独立校验 Reminders 权限
+      if (event.tool == 'create_reminder') {
+        final remRepo = reminderRepository;
+        if (remRepo == null) {
+          return const ClientActionOutcome(
+            approved: true,
+            status: 'unsupported_platform',
+            result: {},
+          );
+        }
+        final remPerm = await remRepo.getPermissionStatus();
+        if (remPerm == ReminderPermissionStatus.unsupported) {
+          return const ClientActionOutcome(
+            approved: true,
+            status: 'unsupported_platform',
+            result: {},
+          );
+        }
+        if (!remPerm.isGranted) {
+          return const ClientActionOutcome(
+            approved: true,
+            status: 'permission_denied',
+            result: {},
+          );
+        }
+        final title = event.args['title']?.toString().trim() ?? '';
+        if (title.isEmpty) {
+          return const ClientActionOutcome(
+            approved: true,
+            status: 'error',
+            result: {'message': '提醒事项标题不能为空'},
+          );
+        }
+        final dueIso = event.args['due_iso']?.toString() ?? '';
+        final created = await remRepo.createReminder(
+          ReminderDraft(
+            title: title,
+            dueDate: dueIso.isNotEmpty ? DateTime.tryParse(dueIso) : null,
+            notes: event.args['notes']?.toString(),
+          ),
+          idempotencyKey: idemKey.isNotEmpty
+              ? idemKey
+              : 'rem_${title.hashCode}_${DateTime.now().millisecondsSinceEpoch}',
+        );
+        final payload = <String, Object?>{
+          'created': true,
+          'reminder_id': created.reminderId,
+        };
+        if (idemKey.isNotEmpty) {
+          await _idempotencyStore.save(
+            ExecutedClientActionRecord(
+              idempotencyKey: idemKey,
+              actionId: event.actionId,
+              tool: event.tool,
+              status: 'ok',
+              result: payload,
+            ),
+          );
+        }
+        return ClientActionOutcome(
+          approved: true,
+          status: 'ok',
+          result: payload,
+        );
+      }
+
       final perm = await calendarRepository.getPermissionStatus();
       if (perm == CalendarPermissionStatus.unsupported) {
         return const ClientActionOutcome(

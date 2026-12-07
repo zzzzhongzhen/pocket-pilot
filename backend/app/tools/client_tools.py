@@ -64,17 +64,46 @@ def delete_calendar_event(
     return f"CLIENT_APPROVAL_DEFERRED:delete:{event_id}"
 
 
+@tool
+def search_calendar_events(
+    query: str = "",
+    start_date: str = "",
+    end_date: str = "",
+) -> str:
+    """在手机本地按关键词或日期区间检索已有系统日历日程（用于修改/删除日程前精准获取真实 event_id）。
+
+    Args:
+        query: 日程标题或地点关键词（可为空，表示列出区间内日程）
+        start_date: 开始日期，格式 YYYY-MM-DD（可为空，默认今天）
+        end_date: 结束日期，格式 YYYY-MM-DD（可为空，默认 7 天后）
+    """
+    return f"CLIENT_TOOL_DEFERRED:search:{query}:{start_date}..{end_date}"
+
+
+@tool
+def create_reminder(
+    title: str,
+    due_iso: str = "",
+    notes: str = "",
+) -> str:
+    """在手机系统「提醒事项」中创建一条待办提醒（服务端将暂停等待手机端用户确认）。"""
+    return f"CLIENT_APPROVAL_DEFERRED:reminder:{title}"
+
+
 CLIENT_TOOLS = [
     get_calendar_free_slots,
+    search_calendar_events,
     create_calendar_event,
     update_calendar_event,
     delete_calendar_event,
+    create_reminder,
 ]
 CLIENT_TOOL_NAMES = {t.name for t in CLIENT_TOOLS}
 APPROVAL_REQUIRED_TOOL_NAMES = {
     "create_calendar_event",
     "update_calendar_event",
     "delete_calendar_event",
+    "create_reminder",
 }
 HIGH_RISK_TOOL_NAMES = {
     "update_calendar_event",

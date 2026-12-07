@@ -5,20 +5,32 @@ import PhotosUI
 import Speech
 import UIKit
 import Vision
+#if canImport(AppIntents)
+import AppIntents
+#endif
 
-/// M4/M5c 原生行动力插件：
+/// M4/M5c/M6b 原生行动力插件：
 /// - M4a：iOS EventKit 日历权限管理与 CRUD（串行后台队列，回包统一切回主线程）
 /// - M4d：PHPicker 隐私单图选择 + Apple Vision 100% 离线中英文 OCR（原图字节永不出原生作用域）
 /// - M5c：AVAudioEngine + SFSpeechRecognizer 实时流式语音听写（离线优先 + 隐私硬锁）
+/// - M6b：EventKit Reminders 提醒事项 CRUD + pocketpilot:// 深链分发 + iOS 16+ AppIntents 锁屏/Siri 快捷入口
 final class NativeActionPlugin: NSObject, FlutterPlugin, FlutterStreamHandler, PHPickerViewControllerDelegate {
   private static let channelName = "com.pocketpilot/native_actions"
   private static let speechStreamChannelName = "com.pocketpilot/speech_stream"
+  private static let deepLinkStreamChannelName = "com.pocketpilot/deep_link_stream"
+
+  private static weak var sharedInstance: NativeActionPlugin?
+  private static var pendingDeepLinkUrl: String?
 
   private let eventStore = EKEventStore()
   private let calendarQueue = DispatchQueue(label: "com.pocketpilot.calendar", qos: .userInitiated)
+  private let reminderQueue = DispatchQueue(label: "com.pocketpilot.reminder", qos: .userInitiated)
   private let ocrQueue = DispatchQueue(label: "com.pocketpilot.ocr", qos: .userInitiated)
   private var pendingOcrResult: FlutterResult?
   private var pendingOcrLanguages: [String] = ["zh-Hans", "zh-Hant", "en-US"]
+
+  // M6b 深链事件流处理器
+  private let deepLinkStreamHandler = DeepLinkStreamHandler()
 
   // M5c 语音听写状态（仅在主线程访问管理生命周期）
   private var speechEventSink: FlutterEventSink?
@@ -40,9 +52,25 @@ final class NativeActionPlugin: NSObject, FlutterPlugin, FlutterStreamHandler, P
       name: speechStreamChannelName,
       binaryMessenger: registrar.messenger()
     )
+    let deepLinkChannel = FlutterEventChannel(
+      name: deepLinkStreamChannelName,
+      binaryMessenger: registrar.messenger()
+    )
     let instance = NativeActionPlugin()
+    sharedInstance = instance
     registrar.addMethodCallDelegate(instance, channel: channel)
     speechEventChannel.setStreamHandler(instance)
+    deepLinkChannel.setStreamHandler(instance.deepLinkStreamHandler)
+  }
+
+  /// 由 SceneDelegate / AppIntents 在主线程分发 `pocketpilot://` 深链动作。
+  static func dispatchDeepLink(_ urlString: String) {
+    DispatchQueue.main.async {
+      if let inst = sharedInstance, inst.deepLinkStreamHandler.emit(urlString) {
+        return
+      }
+      pendingDeepLinkUrl = urlString
+    }
   }
 
   func onListen(
@@ -98,6 +126,32 @@ final class NativeActionPlugin: NSObject, FlutterPlugin, FlutterStreamHandler, P
 
     case "cancelSpeechListening":
       handleCancelSpeechListening(result: result)
+
+    case "getReminderPermissionStatus":
+      result(currentReminderPermissionString())
+
+    case "requestReminderPermission":
+      requestReminderPermission(result: result)
+
+    case "listReminders":
+      handleListReminders(call: call, result: result)
+
+    case "createReminder":
+      handleCreateReminder(call: call, result: result)
+
+    case "completeReminder":
+      handleCompleteReminder(call: call, result: result)
+
+    case "snoozeReminder":
+      handleSnoozeReminder(call: call, result: result)
+
+    case "deleteReminder":
+      handleDeleteReminder(call: call, result: result)
+
+    case "consumeInitialDeepLink":
+      let link = Self.pendingDeepLinkUrl
+      Self.pendingDeepLinkUrl = nil
+      result(link)
 
     default:
       result(FlutterMethodNotImplemented)
@@ -849,4 +903,336 @@ final class NativeActionPlugin: NSObject, FlutterPlugin, FlutterStreamHandler, P
     lastSpeechLevelEmitAt = now
     emitSpeechEvent(["type": "level", "level": normalized])
   }
+
+  // MARK: - M6b Reminders (iOS EventKit EKReminder)
+
+  private func currentReminderPermissionString() -> String {
+    let status = EKEventStore.authorizationStatus(for: .reminder)
+    if #available(iOS 17.0, *) {
+      switch status {
+      case .fullAccess: return "granted"
+      case .writeOnly, .denied: return "denied"
+      case .restricted: return "restricted"
+      case .notDetermined: return "notDetermined"
+      @unknown default: return "denied"
+      }
+    } else {
+      switch status {
+      case .authorized: return "granted"
+      case .denied: return "denied"
+      case .restricted: return "restricted"
+      case .notDetermined: return "notDetermined"
+      @unknown default: return "denied"
+      }
+    }
+  }
+
+  private func requestReminderPermission(result: @escaping FlutterResult) {
+    if #available(iOS 17.0, *) {
+      eventStore.requestFullAccessToReminders { [weak self] _, _ in
+        DispatchQueue.main.async {
+          result(self?.currentReminderPermissionString() ?? "denied")
+        }
+      }
+    } else {
+      eventStore.requestAccess(to: .reminder) { [weak self] _, _ in
+        DispatchQueue.main.async {
+          result(self?.currentReminderPermissionString() ?? "denied")
+        }
+      }
+    }
+  }
+
+  private func serializeReminder(_ reminder: EKReminder) -> [String: Any] {
+    let iso = ISO8601DateFormatter()
+    var dueIso = ""
+    if let comps = reminder.dueDateComponents, let date = Calendar.current.date(from: comps) {
+      dueIso = iso.string(from: date)
+    }
+    return [
+      "id": reminder.calendarItemIdentifier,
+      "title": reminder.title ?? "",
+      "dueIso": dueIso,
+      "isCompleted": reminder.isCompleted,
+      "notes": reminder.notes ?? "",
+      "listTitle": reminder.calendar?.title ?? "",
+    ]
+  }
+
+  private func parseIsoDate(_ raw: String?) -> Date? {
+    guard let raw, !raw.isEmpty else { return nil }
+    let iso = ISO8601DateFormatter()
+    iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    if let d = iso.date(from: raw) { return d }
+    let basic = ISO8601DateFormatter()
+    if let d = basic.date(from: raw) { return d }
+    let df = DateFormatter()
+    df.locale = Locale(identifier: "en_US_POSIX")
+    for fmt in ["yyyy-MM-dd'T'HH:mm:ss.SSS", "yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd HH:mm"] {
+      df.dateFormat = fmt
+      if let d = df.date(from: raw) { return d }
+    }
+    return nil
+  }
+
+  private func handleListReminders(call: FlutterMethodCall, result: @escaping FlutterResult) {
+    guard currentReminderPermissionString() == "granted" else {
+      result(FlutterError(code: "PERMISSION_DENIED", message: "未授予提醒事项权限", details: nil))
+      return
+    }
+    let args = call.arguments as? [String: Any] ?? [:]
+    let includeCompleted = (args["includeCompleted"] as? Bool) ?? false
+
+    reminderQueue.async { [weak self] in
+      guard let self else { return }
+      let predicate = includeCompleted
+        ? self.eventStore.predicateForReminders(in: nil)
+        : self.eventStore.predicateForIncompleteReminders(
+            withDueDateStarting: nil,
+            ending: nil,
+            calendars: nil
+          )
+      self.eventStore.fetchReminders(matching: predicate) { items in
+        let list = (items ?? []).sorted { lhs, rhs in
+          let lDate = lhs.dueDateComponents.flatMap { Calendar.current.date(from: $0) } ?? .distantFuture
+          let rDate = rhs.dueDateComponents.flatMap { Calendar.current.date(from: $0) } ?? .distantFuture
+          return lDate < rDate
+        }.map { self.serializeReminder($0) }
+        DispatchQueue.main.async {
+          result(list)
+        }
+      }
+    }
+  }
+
+  private func handleCreateReminder(call: FlutterMethodCall, result: @escaping FlutterResult) {
+    guard currentReminderPermissionString() == "granted" else {
+      result(FlutterError(code: "PERMISSION_DENIED", message: "未授予提醒事项权限", details: nil))
+      return
+    }
+    let args = call.arguments as? [String: Any] ?? [:]
+    guard let title = args["title"] as? String, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+      result(FlutterError(code: "INVALID_ARGS", message: "提醒标题不能为空", details: nil))
+      return
+    }
+    let dueIso = args["dueIso"] as? String
+    let notes = args["notes"] as? String
+
+    reminderQueue.async { [weak self] in
+      guard let self else { return }
+      let reminder = EKReminder(eventStore: self.eventStore)
+      reminder.title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+      reminder.notes = notes
+      reminder.calendar = self.eventStore.defaultCalendarForNewReminders()
+      if let dueDate = self.parseIsoDate(dueIso) {
+        reminder.dueDateComponents = Calendar.current.dateComponents(
+          [.year, .month, .day, .hour, .minute],
+          from: dueDate
+        )
+        reminder.addAlarm(EKAlarm(absoluteDate: dueDate))
+      }
+      do {
+        try self.eventStore.save(reminder, commit: true)
+        let payload = self.serializeReminder(reminder)
+        DispatchQueue.main.async {
+          result(payload)
+        }
+      } catch {
+        DispatchQueue.main.async {
+          result(FlutterError(code: "REMINDER_CREATE_FAILED", message: error.localizedDescription, details: nil))
+        }
+      }
+    }
+  }
+
+  private func handleCompleteReminder(call: FlutterMethodCall, result: @escaping FlutterResult) {
+    guard currentReminderPermissionString() == "granted" else {
+      result(FlutterError(code: "PERMISSION_DENIED", message: "未授予提醒事项权限", details: nil))
+      return
+    }
+    let args = call.arguments as? [String: Any] ?? [:]
+    guard let id = args["id"] as? String, !id.isEmpty else {
+      result(FlutterError(code: "INVALID_ARGS", message: "缺少提醒 ID", details: nil))
+      return
+    }
+    let completed = (args["completed"] as? Bool) ?? true
+
+    reminderQueue.async { [weak self] in
+      guard let self else { return }
+      guard let item = self.eventStore.calendarItem(withIdentifier: id) as? EKReminder else {
+        DispatchQueue.main.async {
+          result(FlutterError(code: "NOT_FOUND", message: "未找到目标提醒事项", details: nil))
+        }
+        return
+      }
+      item.isCompleted = completed
+      item.completionDate = completed ? Date() : nil
+      do {
+        try self.eventStore.save(item, commit: true)
+        DispatchQueue.main.async { result(["updated": true]) }
+      } catch {
+        DispatchQueue.main.async {
+          result(FlutterError(code: "REMINDER_UPDATE_FAILED", message: error.localizedDescription, details: nil))
+        }
+      }
+    }
+  }
+
+  private func handleSnoozeReminder(call: FlutterMethodCall, result: @escaping FlutterResult) {
+    guard currentReminderPermissionString() == "granted" else {
+      result(FlutterError(code: "PERMISSION_DENIED", message: "未授予提醒事项权限", details: nil))
+      return
+    }
+    let args = call.arguments as? [String: Any] ?? [:]
+    guard let id = args["id"] as? String, !id.isEmpty,
+      let newDate = parseIsoDate(args["dueIso"] as? String)
+    else {
+      result(FlutterError(code: "INVALID_ARGS", message: "缺少顺延参数", details: nil))
+      return
+    }
+
+    reminderQueue.async { [weak self] in
+      guard let self else { return }
+      guard let item = self.eventStore.calendarItem(withIdentifier: id) as? EKReminder else {
+        DispatchQueue.main.async {
+          result(FlutterError(code: "NOT_FOUND", message: "未找到目标提醒事项", details: nil))
+        }
+        return
+      }
+      item.dueDateComponents = Calendar.current.dateComponents(
+        [.year, .month, .day, .hour, .minute],
+        from: newDate
+      )
+      item.alarms?.forEach { item.removeAlarm($0) }
+      item.addAlarm(EKAlarm(absoluteDate: newDate))
+      do {
+        try self.eventStore.save(item, commit: true)
+        let payload = self.serializeReminder(item)
+        DispatchQueue.main.async { result(payload) }
+      } catch {
+        DispatchQueue.main.async {
+          result(FlutterError(code: "REMINDER_UPDATE_FAILED", message: error.localizedDescription, details: nil))
+        }
+      }
+    }
+  }
+
+  private func handleDeleteReminder(call: FlutterMethodCall, result: @escaping FlutterResult) {
+    guard currentReminderPermissionString() == "granted" else {
+      result(FlutterError(code: "PERMISSION_DENIED", message: "未授予提醒事项权限", details: nil))
+      return
+    }
+    let args = call.arguments as? [String: Any] ?? [:]
+    guard let id = args["id"] as? String, !id.isEmpty else {
+      result(FlutterError(code: "INVALID_ARGS", message: "缺少提醒 ID", details: nil))
+      return
+    }
+
+    reminderQueue.async { [weak self] in
+      guard let self else { return }
+      guard let item = self.eventStore.calendarItem(withIdentifier: id) as? EKReminder else {
+        DispatchQueue.main.async {
+          result(FlutterError(code: "NOT_FOUND", message: "未找到目标提醒事项", details: nil))
+        }
+        return
+      }
+      do {
+        try self.eventStore.remove(item, commit: true)
+        DispatchQueue.main.async { result(["deleted": true]) }
+      } catch {
+        DispatchQueue.main.async {
+          result(FlutterError(code: "REMINDER_DELETE_FAILED", message: error.localizedDescription, details: nil))
+        }
+      }
+    }
+  }
 }
+
+private final class DeepLinkStreamHandler: NSObject, FlutterStreamHandler {
+  private var sink: FlutterEventSink?
+
+  func onListen(withArguments arguments: Any?, eventSink events: @escaping FlutterEventSink) -> FlutterError? {
+    sink = events
+    return nil
+  }
+
+  func onCancel(withArguments arguments: Any?) -> FlutterError? {
+    sink = nil
+    return nil
+  }
+
+  func emit(_ url: String) -> Bool {
+    guard let sink else { return false }
+    sink(url)
+    return true
+  }
+}
+
+#if canImport(AppIntents)
+@available(iOS 16.0, *)
+struct QuickVoiceCaptureIntent: AppIntent {
+  static var title: LocalizedStringResource = "语音速记日程"
+  static var description = IntentDescription("立即打开 PocketPilot 并启动实时语音速记。")
+  static var openAppWhenRun: Bool = true
+
+  @MainActor
+  func perform() async throws -> some IntentResult {
+    NativeActionPlugin.dispatchDeepLink("pocketpilot://voice")
+    return .result()
+  }
+}
+
+@available(iOS 16.0, *)
+struct MorningBriefIntent: AppIntent {
+  static var title: LocalizedStringResource = "今日排雷简报"
+  static var description = IntentDescription("打开 PocketPilot 生成今日日程撞车、提醒与带伞简报。")
+  static var openAppWhenRun: Bool = true
+
+  @MainActor
+  func perform() async throws -> some IntentResult {
+    NativeActionPlugin.dispatchDeepLink("pocketpilot://brief")
+    return .result()
+  }
+}
+
+@available(iOS 16.0, *)
+struct QuickCaptureTextIntent: AppIntent {
+  static var title: LocalizedStringResource = "速记文本到 PocketPilot"
+  static var description = IntentDescription("把从微信/浏览器复制或分享的文字一键送入 PocketPilot 拆解成日程与提醒。")
+  static var openAppWhenRun: Bool = true
+
+  @Parameter(title: "待解析文本")
+  var text: String
+
+  @MainActor
+  func perform() async throws -> some IntentResult {
+    let encoded = text.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+    NativeActionPlugin.dispatchDeepLink("pocketpilot://capture?text=\(encoded)")
+    return .result()
+  }
+}
+
+@available(iOS 16.0, *)
+struct PocketPilotShortcuts: AppShortcutsProvider {
+  static var appShortcuts: [AppShortcut] {
+    AppShortcut(
+      intent: QuickVoiceCaptureIntent(),
+      phrases: [
+        "用 \(.applicationName) 语音速记",
+        "在 \(.applicationName) 里记日程",
+      ],
+      shortTitle: "语音速记",
+      systemImageName: "mic.fill"
+    )
+    AppShortcut(
+      intent: MorningBriefIntent(),
+      phrases: [
+        "用 \(.applicationName) 看今日简报",
+        "打开 \(.applicationName) 排雷简报",
+      ],
+      shortTitle: "今日简报",
+      systemImageName: "sun.max.fill"
+    )
+  }
+}
+#endif

@@ -5,7 +5,9 @@ import 'package:material_ui/material_ui.dart';
 import '../config/app_config.dart';
 import '../models/calendar_event.dart';
 import '../models/local_model_info.dart';
+import '../models/reminder_item.dart';
 import '../providers/calendar_provider.dart';
+import '../providers/reminder_provider.dart';
 import '../providers/settings_provider.dart';
 import '../providers/speech_provider.dart';
 import '../services/local_llm_chat_engine.dart';
@@ -138,6 +140,9 @@ class _PermissionsCard extends ConsumerWidget {
     final calState = ref.watch(calendarProvider);
     final notifier = ref.read(calendarProvider.notifier);
     final status = calState.permissionStatus;
+    final remState = ref.watch(reminderProvider);
+    final remNotifier = ref.read(reminderProvider.notifier);
+    final remStatus = remState.permissionStatus;
     final speechState = ref.watch(speechProvider);
     final speechNotifier = ref.read(speechProvider.notifier);
     final speechStatus = speechState.permissionStatus;
@@ -169,6 +174,34 @@ class _PermissionsCard extends ConsumerWidget {
                 child: const Text('去设置'),
               ),
               CalendarPermissionStatus.unsupported => const SizedBox.shrink(),
+            },
+          ),
+          const Divider(height: 1),
+          ListTile(
+            leading: Icon(
+              Icons.check_circle_outline_rounded,
+              color: remStatus.isGranted
+                  ? colors.primary
+                  : colors.onSurfaceVariant,
+            ),
+            title: const Text('系统提醒事项（iOS Reminders）'),
+            subtitle: Text(remStatus.displayLabel),
+            trailing: switch (remStatus) {
+              ReminderPermissionStatus.granted => IconButton(
+                tooltip: '刷新状态',
+                icon: const Icon(Icons.refresh_rounded),
+                onPressed: () => remNotifier.refresh(),
+              ),
+              ReminderPermissionStatus.notDetermined => FilledButton.tonal(
+                onPressed: () => remNotifier.requestPermissionAndRefresh(),
+                child: const Text('去授权'),
+              ),
+              ReminderPermissionStatus.denied ||
+              ReminderPermissionStatus.restricted => TextButton(
+                onPressed: () => remNotifier.openSystemSettings(),
+                child: const Text('去设置'),
+              ),
+              ReminderPermissionStatus.unsupported => const SizedBox.shrink(),
             },
           ),
           const Divider(height: 1),

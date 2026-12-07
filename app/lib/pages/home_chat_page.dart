@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
@@ -6,8 +8,11 @@ import '../models/chat_message.dart';
 import '../models/local_model_info.dart';
 import '../providers/calendar_provider.dart';
 import '../providers/chat_provider.dart';
+import '../providers/reminder_provider.dart';
 import '../providers/settings_provider.dart';
 import '../providers/speech_provider.dart';
+import '../services/clipboard_intent_detector.dart';
+import '../services/deep_link_service.dart';
 import '../services/message_display_sanitizer.dart';
 import '../services/morning_brief_analyzer.dart';
 import '../services/ocr_schedule_parser.dart';
@@ -24,10 +29,18 @@ class HomeChatPage extends ConsumerStatefulWidget {
   ConsumerState<HomeChatPage> createState() => _HomeChatPageState();
 }
 
-class _HomeChatPageState extends ConsumerState<HomeChatPage> {
+class _HomeChatPageState extends ConsumerState<HomeChatPage>
+    with WidgetsBindingObserver {
   final TextEditingController _textController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
   final FocusNode _inputFocusNode = FocusNode();
+  final DeepLinkService _deepLinkService = DeepLinkService();
+  final ClipboardIntentDetector _clipboardDetector =
+      const ClipboardIntentDetector();
+  final Set<int> _dismissedClipboardHashes = <int>{};
+  StreamSubscription<DeepLinkAction>? _deepLinkSub;
+  ClipboardIntentSuggestion? _clipboardSuggestion;
+
   /// `null` 表示智能自适应（空对话自动展开总览，开聊后自动折叠为单行精简状态条）；
   /// 用户手动点击折叠/展开按钮后尊重用户选择。
   bool? _overviewExpandedOverride;
@@ -36,9 +49,72 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _loadOverviewWeather();
+      _initDeepLinks();
     });
+  }
+
+  Future<void> _initDeepLinks() async {
+    final initial = await _deepLinkService.consumeInitialAction();
+    if (mounted && initial != null) {
+      _handleDeepLink(initial);
+    }
+    _deepLinkSub ??= _deepLinkService.actions.listen((action) {
+      if (mounted) _handleDeepLink(action);
+    });
+  }
+
+  void _handleDeepLink(DeepLinkAction action) {
+    final mode = ref.read(settingsProvider).inferenceMode;
+    switch (action.type) {
+      case DeepLinkActionType.voice:
+        ref.read(speechProvider.notifier).toggleListening(
+          requireOnDeviceOnly: mode == InferenceMode.localOnly,
+        );
+      case DeepLinkActionType.brief:
+        if (!ref.read(chatProvider).isBusy) {
+          ref.read(chatProvider.notifier).generateMorningBrief();
+        }
+      case DeepLinkActionType.capture:
+        final captured = action.text?.trim() ?? '';
+        if (captured.isNotEmpty) {
+          _textController.value = TextEditingValue(
+            text: captured,
+            selection: TextSelection.collapsed(offset: captured.length),
+          );
+          if (!ref.read(chatProvider).isBusy) {
+            unawaited(ref.read(chatProvider.notifier).sendMessage(captured));
+            _textController.clear();
+          }
+        }
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_scanClipboardLocally());
+      unawaited(ref.read(calendarProvider.notifier).refresh());
+      unawaited(ref.read(reminderProvider.notifier).refresh());
+    }
+  }
+
+  Future<void> _scanClipboardLocally() async {
+    try {
+      final data = await Clipboard.getData(Clipboard.kTextPlain);
+      if (!mounted) return;
+      final hit = _clipboardDetector.detect(
+        data?.text,
+        dismissedFingerprints: _dismissedClipboardHashes,
+      );
+      if (hit != null && mounted) {
+        setState(() => _clipboardSuggestion = hit);
+      }
+    } catch (_) {
+      // 剪贴板不可读取或无文本时静默忽略
+    }
   }
 
   Future<void> _loadOverviewWeather() async {
@@ -59,6 +135,8 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    unawaited(_deepLinkSub?.cancel());
     _textController.dispose();
     _scrollController.dispose();
     _inputFocusNode.dispose();
@@ -207,6 +285,7 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage> {
     final chatState = ref.watch(chatProvider);
     final speechState = ref.watch(speechProvider);
     final calendarState = ref.watch(calendarProvider);
+    final reminderState = ref.watch(reminderProvider);
     final mode = ref.watch(settingsProvider.select((s) => s.inferenceMode));
     final theme = Theme.of(context);
 
@@ -224,7 +303,7 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage> {
         ? PilotAvatarMood.listening
         : chatState.isBusy
         ? PilotAvatarMood.thinking
-        : todayConflicts.isNotEmpty
+        : (todayConflicts.isNotEmpty || reminderState.overdueCount > 0)
         ? PilotAvatarMood.alert
         : PilotAvatarMood.idle;
 
@@ -255,9 +334,11 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage> {
       );
     }
 
-    void openNotes() {
+    void openNotes([int initialTabIndex = 0]) {
       Navigator.of(context).push(
-        MaterialPageRoute<void>(builder: (_) => const NotesPage()),
+        MaterialPageRoute<void>(
+          builder: (_) => NotesPage(initialTabIndex: initialTabIndex),
+        ),
       );
     }
 
@@ -326,14 +407,72 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage> {
                 message: chatState.errorMessage!,
                 onRetry: () => ref.read(chatProvider.notifier).retryLastMessage(),
               ),
+            if (_clipboardSuggestion != null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 6, 12, 2),
+                child: Material(
+                  color: theme.colorScheme.primaryContainer.withValues(alpha: 0.55),
+                  borderRadius: BorderRadius.circular(14),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.content_paste_go_rounded,
+                          size: 16,
+                          color: theme.colorScheme.primary,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            _clipboardSuggestion!.summaryLabel,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ),
+                        TextButton(
+                          onPressed: () {
+                            final hit = _clipboardSuggestion!;
+                            _dismissedClipboardHashes.add(hit.fingerprint);
+                            setState(() => _clipboardSuggestion = null);
+                            unawaited(
+                              ref
+                                  .read(chatProvider.notifier)
+                                  .sendMessage(hit.rawText),
+                            );
+                          },
+                          child: const Text('一键解析'),
+                        ),
+                        IconButton(
+                          tooltip: '忽略剪贴板提示',
+                          visualDensity: VisualDensity.compact,
+                          icon: const Icon(Icons.close, size: 16),
+                          onPressed: () {
+                            _dismissedClipboardHashes.add(
+                              _clipboardSuggestion!.fingerprint,
+                            );
+                            setState(() => _clipboardSuggestion = null);
+                          },
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
             TodayOverviewPanel(
               mode: mode,
               mood: avatarMood,
               speechLevel: speechState.level,
               todayEvents: todayEvents,
               conflicts: todayConflicts,
-              pendingReminderCount: 0,
-              overdueReminderCount: 0,
+              pendingReminderCount: reminderState.pendingCount,
+              overdueReminderCount: reminderState.overdueCount,
               weather: mode == InferenceMode.localOnly ? null : _overviewWeather,
               collapsed: !(_overviewExpandedOverride ?? chatState.messages.isEmpty),
               onToggleCollapse: () {
@@ -346,8 +485,8 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage> {
                   ref.read(chatProvider.notifier).generateMorningBrief();
                 }
               },
-              onTapSchedule: openNotes,
-              onTapReminders: openNotes,
+              onTapSchedule: () => openNotes(0),
+              onTapReminders: () => openNotes(3),
             ),
             Expanded(
               child: chatState.messages.isEmpty

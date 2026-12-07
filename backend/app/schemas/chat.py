@@ -66,6 +66,26 @@ class FreeSlotsToolResult(BaseModel):
     free_slots: list[FreeSlotItem] = Field(default_factory=list)
 
 
+class CalendarEventMatchItem(BaseModel):
+    """M6b 本地按关键词/日期匹配到的候选日程摘要（供改删前精准定位 event_id）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    event_id: str = Field(..., min_length=1)
+    title: str
+    start_iso: str
+    end_iso: str
+    location: str = ""
+
+
+class CalendarSearchToolResult(BaseModel):
+    """M6b 本地检索日程回传载荷。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    matches: list[CalendarEventMatchItem] = Field(default_factory=list)
+
+
 class ResumeRunRequest(BaseModel):
     """M4b/M4c 客户端完成本地只读计算或人工审批后的恢复请求体。"""
 

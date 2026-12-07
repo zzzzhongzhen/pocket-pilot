@@ -25,6 +25,7 @@ import '../storage/local_memory_store.dart';
 import 'calendar_provider.dart';
 import 'memory_provider.dart';
 import 'notes_provider.dart';
+import 'reminder_provider.dart';
 import 'settings_provider.dart';
 
 final briefWeatherClientProvider = Provider<BriefWeatherClient>(
@@ -52,6 +53,7 @@ final clientActionIdempotencyStoreProvider =
 final clientActionCoordinatorProvider = Provider<ClientActionCoordinator>(
   (ref) => ClientActionCoordinator(
     calendarRepository: ref.watch(calendarRepositoryProvider),
+    reminderRepository: ref.watch(reminderRepositoryProvider),
     idempotencyStore: ref.watch(clientActionIdempotencyStoreProvider),
   ),
 );

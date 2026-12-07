@@ -17,6 +17,7 @@ from sse_starlette.sse import EventSourceResponse
 from app.agent.graph import build_agent_graph
 from app.api.run_store import RunSession, run_event_store
 from app.schemas.chat import (
+    CalendarSearchToolResult,
     ChatRequest,
     FreeSlotsToolResult,
     ResumeRunRequest,
@@ -381,6 +382,17 @@ async def resume_run_action(
             raise HTTPException(
                 status_code=422,
                 detail=f"free_slots payload violates privacy whitelist: {exc.errors()}",
+            ) from exc
+    elif tool_name == "search_calendar_events" and resume_request.status == "ok":
+        try:
+            validated_search = CalendarSearchToolResult.model_validate(
+                resume_request.result
+            )
+            sanitized_result = validated_search.model_dump()
+        except ValidationError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"calendar search payload invalid: {exc.errors()}",
             ) from exc
 
     start_cursor = await session.resume_from_action(resume_request.idempotency_key)

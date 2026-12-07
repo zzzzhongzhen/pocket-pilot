@@ -2,10 +2,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/calendar_event.dart';
+import '../models/reminder_item.dart';
 import '../models/user_memory.dart';
 import '../providers/calendar_provider.dart';
 import '../providers/memory_provider.dart';
 import '../providers/notes_provider.dart';
+import '../providers/reminder_provider.dart';
 
 /// M2/M3/M4a 三 Tab 行动与记忆页：近期日程（iOS EventKit）/ 私人备忘 / 长期记忆。
 class NotesPage extends ConsumerStatefulWidget {
@@ -20,8 +22,8 @@ class NotesPage extends ConsumerStatefulWidget {
 class _NotesPageState extends ConsumerState<NotesPage>
     with SingleTickerProviderStateMixin {
   late final TabController _tabController = TabController(
-    length: 3,
-    initialIndex: widget.initialTabIndex.clamp(0, 2),
+    length: 4,
+    initialIndex: widget.initialTabIndex.clamp(0, 3),
     vsync: this,
   );
   final TextEditingController _noteSearchCtrl = TextEditingController();
@@ -96,10 +98,66 @@ class _NotesPageState extends ConsumerState<NotesPage>
     await ref.read(memoryProvider.notifier).updateMemory(memory.id, nextText);
   }
 
+  Future<void> _showAddReminderDialog() async {
+    final titleCtrl = TextEditingController();
+    final notesCtrl = TextEditingController();
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogCtx) => AlertDialog(
+        title: const Text('新建系统提醒事项'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: titleCtrl,
+              autofocus: true,
+              decoration: const InputDecoration(
+                labelText: '提醒内容',
+                hintText: '例如：提前半小时带体检报告',
+              ),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: notesCtrl,
+              decoration: const InputDecoration(
+                labelText: '备注（可选）',
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogCtx).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogCtx).pop(true),
+            child: const Text('写入提醒'),
+          ),
+        ],
+      ),
+    );
+    final title = titleCtrl.text.trim();
+    final notes = notesCtrl.text.trim();
+    titleCtrl.dispose();
+    notesCtrl.dispose();
+    if (!mounted || confirmed != true || title.isEmpty) return;
+    await ref.read(reminderProvider.notifier).createReminder(
+      ReminderDraft(
+        title: title,
+        dueDate: DateTime.now().add(const Duration(hours: 2)),
+        notes: notes.isEmpty ? null : notes,
+      ),
+      idempotencyKey:
+          'manual_rem_${title.hashCode}_${DateTime.now().millisecondsSinceEpoch}',
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final tabIdx = _tabController.index;
     final calState = ref.watch(calendarProvider);
+    final remState = ref.watch(reminderProvider);
 
     return Scaffold(
       appBar: AppBar(
@@ -111,13 +169,22 @@ class _NotesPageState extends ConsumerState<NotesPage>
               icon: const Icon(Icons.refresh_rounded),
               onPressed: () => ref.read(calendarProvider.notifier).refresh(),
             ),
+          if (tabIdx == 3)
+            IconButton(
+              tooltip: '刷新提醒',
+              icon: const Icon(Icons.refresh_rounded),
+              onPressed: () => ref.read(reminderProvider.notifier).refresh(),
+            ),
         ],
         bottom: TabBar(
           controller: _tabController,
+          isScrollable: false,
+          labelStyle: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
           tabs: const [
-            Tab(icon: Icon(Icons.event_note_outlined, size: 18), text: '近期日程'),
-            Tab(icon: Icon(Icons.lock_outline, size: 18), text: '私人备忘'),
-            Tab(icon: Icon(Icons.psychology_outlined, size: 18), text: '长期记忆'),
+            Tab(icon: Icon(Icons.event_note_outlined, size: 17), text: '近期日程'),
+            Tab(icon: Icon(Icons.lock_outline, size: 17), text: '私人备忘'),
+            Tab(icon: Icon(Icons.psychology_outlined, size: 17), text: '长期记忆'),
+            Tab(icon: Icon(Icons.check_circle_outline, size: 17), text: '提醒事项'),
           ],
         ),
       ),
@@ -135,11 +202,19 @@ class _NotesPageState extends ConsumerState<NotesPage>
             icon: const Icon(Icons.add),
             label: const Text('记一条'),
           ),
-        _ => FloatingActionButton.extended(
+        2 => FloatingActionButton.extended(
             onPressed: _showAddMemoryDialog,
             icon: const Icon(Icons.add),
             label: const Text('加记忆'),
           ),
+        _ =>
+          remState.permissionStatus.isGranted
+              ? FloatingActionButton.extended(
+                  onPressed: _showAddReminderDialog,
+                  icon: const Icon(Icons.add),
+                  label: const Text('记提醒'),
+                )
+              : null,
       },
       body: TabBarView(
         controller: _tabController,
@@ -147,8 +222,132 @@ class _NotesPageState extends ConsumerState<NotesPage>
           _buildCalendarTab(context),
           _buildNotesTab(context),
           _buildMemoriesTab(context),
+          _buildRemindersTab(context),
         ],
       ),
+    );
+  }
+
+  Widget _buildRemindersTab(BuildContext context) {
+    final remState = ref.watch(reminderProvider);
+    final notifier = ref.read(reminderProvider.notifier);
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+
+    if (remState.isLoading) {
+      return const Center(child: CircularProgressIndicator());
+    }
+
+    if (!remState.permissionStatus.isGranted) {
+      final isDenied = remState.permissionStatus.needsSettingsGuidance;
+      final isUnsupported =
+          remState.permissionStatus == ReminderPermissionStatus.unsupported;
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.notifications_active_outlined,
+                size: 46,
+                color: colors.onSurfaceVariant,
+              ),
+              const SizedBox(height: 12),
+              Text(
+                isUnsupported
+                    ? '当前平台暂不支持系统提醒事项（仅 iOS）'
+                    : isDenied
+                    ? '提醒事项权限未开启，无法同步待办提醒'
+                    : '授权提醒事项以同步 iOS 待办并支持首页直接勾选完成',
+                textAlign: TextAlign.center,
+                style: theme.textTheme.titleSmall,
+              ),
+              const SizedBox(height: 14),
+              if (!isUnsupported)
+                FilledButton.icon(
+                  onPressed: isDenied
+                      ? () => notifier.openSystemSettings()
+                      : () => notifier.requestPermissionAndRefresh(),
+                  icon: Icon(isDenied ? Icons.settings_outlined : Icons.check),
+                  label: Text(isDenied ? '前往系统设置' : '授权提醒事项'),
+                ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    if (remState.pendingItems.isEmpty) {
+      return Center(
+        child: Text(
+          '当前没有未完成的系统提醒事项\n可在对话中随口说「提醒我…」或点右下角新建',
+          textAlign: TextAlign.center,
+          style: theme.textTheme.bodyMedium?.copyWith(
+            color: colors.onSurfaceVariant,
+          ),
+        ),
+      );
+    }
+
+    return ListView.separated(
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+      padding: const EdgeInsets.fromLTRB(12, 12, 12, 80),
+      itemCount: remState.pendingItems.length,
+      separatorBuilder: (_, _) => const SizedBox(height: 8),
+      itemBuilder: (context, index) {
+        final item = remState.pendingItems[index];
+        final overdue = item.isOverdue();
+        return Card(
+          child: ListTile(
+            leading: Checkbox(
+              value: item.isCompleted,
+              onChanged: (v) {
+                if (v != null) {
+                  notifier.toggleCompleted(item.reminderId, completed: v);
+                }
+              },
+            ),
+            title: Text(
+              item.title,
+              style: TextStyle(
+                fontWeight: FontWeight.w600,
+                color: overdue ? colors.error : colors.onSurface,
+              ),
+            ),
+            subtitle: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (item.dueDate != null)
+                  Text(
+                    '${overdue ? '已过期 · ' : ''}${_formatDate(item.dueDate!)} ${_formatHm(item.dueDate!)}',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: overdue ? colors.error : colors.onSurfaceVariant,
+                    ),
+                  ),
+                if (item.notes != null && item.notes!.isNotEmpty)
+                  Text(item.notes!, style: theme.textTheme.bodySmall),
+              ],
+            ),
+            trailing: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (overdue)
+                  TextButton(
+                    onPressed: () => notifier.snoozeToTomorrow(item.reminderId),
+                    child: const Text('顺延明天'),
+                  ),
+                IconButton(
+                  tooltip: '删除提醒',
+                  icon: const Icon(Icons.delete_outline, size: 19),
+                  onPressed: () => notifier.deleteReminder(item.reminderId),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
     );
   }
 
