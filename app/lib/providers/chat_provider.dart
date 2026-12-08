@@ -360,6 +360,15 @@ class ChatNotifier extends Notifier<ChatState> {
         };
         state = state.copyWith(connectionState: nextConn);
 
+      case PlanUpdateEvent(:final goal, :final steps):
+        _updateMessage(
+          assistantId,
+          (msg) => msg.copyWith(
+            planGoal: goal.isNotEmpty ? goal : msg.planGoal,
+            planSteps: steps,
+          ),
+        );
+
       case ToolStartEvent(:final tool, :final args):
         _updateMessage(
           assistantId,
@@ -519,6 +528,9 @@ class ChatNotifier extends Notifier<ChatState> {
         (item) => item.tool == event.tool && !item.isCompleted,
       );
       final summary = switch (outcome.status) {
+        'ok' when event.tool == 'get_schedule_and_tasks_snapshot' =>
+          '已采集本地日程与待办快照',
+        'ok' when event.tool == 'search_calendar_events' => '已检索本地匹配日程',
         'ok' => '已在本地完成空闲时段脱敏计算（不含日程标题）',
         'timeout' => '本地日历读取超时，已降级通知云端',
         'permission_denied' => '未授予日历权限，已降级通知云端',
@@ -604,10 +616,11 @@ class ChatNotifier extends Notifier<ChatState> {
     );
   }
 
-  /// M4c：用户在审批卡上点击【确认执行】或【取消操作】（带幂等防连点守卫）。
+  /// M4c/M7b：用户在审批卡上点击【确认执行】或【取消操作】（带幂等防连点守卫，支持批量重排勾选子集）。
   Future<void> resolvePendingApproval(
     String messageId, {
     required bool approved,
+    Set<String>? selectedOpIds,
   }) async {
     final target = state.messages.where((m) => m.id == messageId).firstOrNull;
     final approval = target?.pendingApproval;
@@ -629,21 +642,38 @@ class ChatNotifier extends Notifier<ChatState> {
     final outcome = await coordinator.executeApprovalDecision(
       approval.event,
       approved: approved,
+      selectedOpIds: selectedOpIds,
     );
+
+    String? execSummary;
+    if (approval.event.kind == ActionRequiredKind.batchRescheduleApproval) {
+      if (!approved || outcome.status == 'cancelled') {
+        execSummary = '已取消本次重排，原日程保持不变';
+      } else if (outcome.status == 'ok') {
+        final cnt = (outcome.result['succeeded_count'] as num?)?.toInt() ?? 0;
+        execSummary = '已批准并成功落地 $cnt 项日程/提醒变更';
+      } else if (outcome.result['rolled_back'] == true) {
+        execSummary = '中途写入异常，已自动回滚原日程保持一致';
+      } else {
+        execSummary = '执行未完成：${outcome.result['message'] ?? outcome.status}';
+      }
+    }
 
     _updateMessage(
       messageId,
       (msg) => msg.copyWith(
         pendingApproval: approval.copyWith(
-          decision: approved
+          decision: approved && outcome.status == 'ok'
               ? ApprovalDecisionStatus.approved
-              : ApprovalDecisionStatus.cancelled,
+              : (approved ? ApprovalDecisionStatus.cancelled : ApprovalDecisionStatus.cancelled),
+          executionSummary: execSummary,
         ),
       ),
     );
 
     if (approved && outcome.status == 'ok') {
       unawaited(ref.read(calendarProvider.notifier).refresh());
+      unawaited(ref.read(reminderProvider.notifier).refresh());
     }
 
     await _resumeCloudStream(

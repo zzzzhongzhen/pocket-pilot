@@ -42,6 +42,11 @@ sealed class SseEvent {
         runId: runId,
         stage: payload['stage']?.toString() ?? 'thinking',
       ),
+      'plan_update' => _parsePlanUpdate(
+        eventId: eventId,
+        runId: runId,
+        payload: payload,
+      ),
       'tool_start' => ToolStartEvent(
         eventId: eventId,
         runId: runId,
@@ -77,15 +82,49 @@ sealed class SseEvent {
     };
   }
 
+  static PlanUpdateEvent _parsePlanUpdate({
+    required int eventId,
+    required String runId,
+    required Map<String, dynamic> payload,
+  }) {
+    final rawSteps = payload['steps'];
+    final steps = <AgentPlanStep>[];
+    if (rawSteps is List) {
+      for (final item in rawSteps) {
+        if (item is Map) {
+          final map = Map<String, dynamic>.from(item);
+          steps.add(
+            AgentPlanStep(
+              id: map['id']?.toString() ?? '',
+              title: map['title']?.toString() ?? '',
+              domain: map['domain']?.toString() ?? 'cloud',
+              status: map['status']?.toString() ?? 'pending',
+              detail: map['detail']?.toString() ?? '',
+              latencyMs: (map['latency_ms'] as num?)?.toInt(),
+            ),
+          );
+        }
+      }
+    }
+    return PlanUpdateEvent(
+      eventId: eventId,
+      runId: runId,
+      goal: payload['goal']?.toString() ?? '',
+      steps: steps,
+    );
+  }
+
   static ActionRequiredEvent _parseActionRequired({
     required int eventId,
     required String runId,
     required Map<String, dynamic> payload,
   }) {
     final rawKind = payload['kind']?.toString() ?? 'client_tool_request';
-    final kind = rawKind == 'approval'
-        ? ActionRequiredKind.approval
-        : ActionRequiredKind.clientTool;
+    final kind = switch (rawKind) {
+      'approval' => ActionRequiredKind.approval,
+      'batch_reschedule_approval' => ActionRequiredKind.batchRescheduleApproval,
+      _ => ActionRequiredKind.clientTool,
+    };
     return ActionRequiredEvent(
       eventId: eventId,
       runId: runId,
@@ -197,13 +236,52 @@ final class DoneEvent extends SseEvent {
   final double? tokensPerSecond;
 }
 
-/// M4 新增：服务端 LangGraph interrupt 挂起后向客户端发出的动作请求类别。
+/// M7：Agent 多步规划轨迹的单步状态。
+class AgentPlanStep {
+  const AgentPlanStep({
+    required this.id,
+    required this.title,
+    required this.domain,
+    required this.status,
+    this.detail = '',
+    this.latencyMs,
+  });
+
+  final String id;
+  final String title;
+
+  /// `cloud` / `edge` / `verify` / `approval`
+  final String domain;
+
+  /// `pending` / `running` / `done` / `failed`
+  final String status;
+  final String detail;
+  final int? latencyMs;
+}
+
+/// M7 新增：服务端推送的实时规划步骤更新事件。
+final class PlanUpdateEvent extends SseEvent {
+  const PlanUpdateEvent({
+    required super.eventId,
+    required super.runId,
+    required this.goal,
+    required this.steps,
+  });
+
+  final String goal;
+  final List<AgentPlanStep> steps;
+}
+
+/// M4/M7 新增：服务端 LangGraph interrupt 挂起后向客户端发出的动作请求类别。
 enum ActionRequiredKind {
-  /// M4b：只读脱敏客户端工具（如计算手机空闲时段，无需弹窗打扰）。
+  /// M4b/M7：只读客户端工具（如空闲时段/日程快照，静默执行无需弹窗打扰）。
   clientTool,
 
-  /// M4c：涉及修改/删除/写入系统日历的操作，必须弹窗等待用户明确审批。
+  /// M4c：单条涉及修改/删除/写入系统日历或提醒的操作，必须弹窗等待用户明确审批。
   approval,
+
+  /// M7：批量重排 Before/After 时间轴审批卡，经确定性校验器验算后一键批准执行。
+  batchRescheduleApproval,
 }
 
 /// M4 增量扩展到 `sealed class SseEvent` 的第 7 类事件。

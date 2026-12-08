@@ -8,23 +8,29 @@ enum ChatRole { user, assistant }
 
 enum ApprovalDecisionStatus { pending, executing, approved, cancelled }
 
-/// M4c：服务端 LangGraph interrupt 挂起后渲染在对话流中的审批卡片状态。
+/// M4c/M7：服务端 LangGraph interrupt 挂起后渲染在对话流中的审批卡片状态。
 class PendingApprovalState {
   const PendingApprovalState({
     required this.event,
     this.decision = ApprovalDecisionStatus.pending,
     this.originalPrompt = '',
+    this.executionSummary,
   });
 
   final ActionRequiredEvent event;
   final ApprovalDecisionStatus decision;
   final String originalPrompt;
+  final String? executionSummary;
 
-  PendingApprovalState copyWith({ApprovalDecisionStatus? decision}) {
+  PendingApprovalState copyWith({
+    ApprovalDecisionStatus? decision,
+    String? executionSummary,
+  }) {
     return PendingApprovalState(
       event: event,
       decision: decision ?? this.decision,
       originalPrompt: originalPrompt,
+      executionSummary: executionSummary ?? this.executionSummary,
     );
   }
 }
@@ -78,6 +84,8 @@ class ChatMessage {
     this.screenshotDraft,
     this.morningBrief,
     this.multiActionBundle,
+    this.planGoal,
+    this.planSteps = const [],
   });
 
   final String id;
@@ -118,6 +126,10 @@ class ChatMessage {
   /// M6c：跨系统日历 + 提醒事项 + 长期记忆一键落地组合行动卡。
   final MultiActionBundleState? multiActionBundle;
 
+  /// M7：多步规划与端云执行轨迹。
+  final String? planGoal;
+  final List<AgentPlanStep> planSteps;
+
   ChatMessage copyWith({
     String? text,
     List<ToolCallRecord>? toolCalls,
@@ -136,6 +148,8 @@ class ChatMessage {
     ScreenshotDraftState? screenshotDraft,
     MorningBriefReport? morningBrief,
     MultiActionBundleState? multiActionBundle,
+    String? planGoal,
+    List<AgentPlanStep>? planSteps,
   }) {
     return ChatMessage(
       id: id,
@@ -157,6 +171,8 @@ class ChatMessage {
       screenshotDraft: screenshotDraft ?? this.screenshotDraft,
       morningBrief: morningBrief ?? this.morningBrief,
       multiActionBundle: multiActionBundle ?? this.multiActionBundle,
+      planGoal: planGoal ?? this.planGoal,
+      planSteps: planSteps ?? this.planSteps,
     );
   }
 }

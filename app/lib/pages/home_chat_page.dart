@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../models/chat_event.dart';
 import '../models/chat_message.dart';
 import '../models/local_model_info.dart';
 import '../providers/calendar_provider.dart';
@@ -19,6 +20,7 @@ import '../services/ocr_schedule_parser.dart';
 import '../widgets/markdown_message_text.dart';
 import '../widgets/multi_action_bundle_card.dart';
 import '../widgets/pilot_avatar_widget.dart';
+import '../widgets/reschedule_diff_card.dart';
 import '../widgets/today_overview_panel.dart';
 import 'notes_page.dart';
 import 'settings_page.dart';
@@ -537,6 +539,13 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage>
                                 msg.id,
                                 approved: approved,
                               ),
+                          onBatchRescheduleApprove: (selectedOpIds) => ref
+                              .read(chatProvider.notifier)
+                              .resolvePendingApproval(
+                                msg.id,
+                                approved: true,
+                                selectedOpIds: selectedOpIds,
+                              ),
                           onScreenshotDraftEdit: (title, location) => ref
                               .read(chatProvider.notifier)
                               .updateScreenshotDraft(
@@ -786,6 +795,7 @@ class _MessageBubble extends StatelessWidget {
     required this.onGoDownloadModel,
     required this.onSaveNoteDraft,
     required this.onApprovalDecision,
+    required this.onBatchRescheduleApprove,
     required this.onScreenshotDraftEdit,
     required this.onSaveScreenshotCalendar,
     required this.onSaveScreenshotNote,
@@ -802,6 +812,7 @@ class _MessageBubble extends StatelessWidget {
   final VoidCallback onGoDownloadModel;
   final VoidCallback onSaveNoteDraft;
   final ValueChanged<bool> onApprovalDecision;
+  final void Function(Set<String> selectedOpIds) onBatchRescheduleApprove;
   final void Function(String title, String location) onScreenshotDraftEdit;
   final ValueChanged<bool> onSaveScreenshotCalendar;
   final VoidCallback onSaveScreenshotNote;
@@ -919,10 +930,18 @@ class _MessageBubble extends StatelessWidget {
                 onExecuteAll: onExecuteBundle,
               ),
             if (!isUser && message.pendingApproval != null)
-              _ApprovalActionCard(
-                approval: message.pendingApproval!,
-                onDecision: onApprovalDecision,
-              ),
+              if (message.pendingApproval!.event.kind ==
+                  ActionRequiredKind.batchRescheduleApproval)
+                RescheduleDiffCard(
+                  approval: message.pendingApproval!,
+                  onApprove: onBatchRescheduleApprove,
+                  onCancel: () => onApprovalDecision(false),
+                )
+              else
+                _ApprovalActionCard(
+                  approval: message.pendingApproval!,
+                  onDecision: onApprovalDecision,
+                ),
             if (!isUser && message.screenshotDraft != null)
               _ScreenshotDraftCard(
                 draft: message.screenshotDraft!,

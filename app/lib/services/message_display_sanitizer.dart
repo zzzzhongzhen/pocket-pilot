@@ -45,6 +45,8 @@ class MessageDisplaySanitizer {
     final actionText = switch (toolName) {
       'get_calendar_free_slots' => '检查手机空闲时段（已脱敏）',
       'search_calendar_events' => '本地检索匹配日程',
+      'get_schedule_and_tasks_snapshot' => '采集本地日程与逾期待办快照',
+      'propose_reschedule_plan' => '验算并生成批量重排方案',
       'create_calendar_event' => '准备写入系统日历',
       'update_calendar_event' => '准备修改系统日历',
       'delete_calendar_event' => '准备删除系统日历',

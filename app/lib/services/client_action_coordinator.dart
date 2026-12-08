@@ -7,6 +7,7 @@ import '../storage/local_memory_store.dart';
 import 'calendar_repository.dart';
 import 'free_slot_calculator.dart';
 import 'reminder_repository.dart';
+import 'reschedule_executor.dart';
 
 /// 客户端原生动作执行回包（供提交到 `POST /api/v1/runs/{run_id}/resume`）。
 class ClientActionOutcome {
@@ -43,7 +44,8 @@ class ClientActionCoordinator {
     ActionRequiredEvent event,
   ) async {
     if (event.tool != 'get_calendar_free_slots' &&
-        event.tool != 'search_calendar_events') {
+        event.tool != 'search_calendar_events' &&
+        event.tool != 'get_schedule_and_tasks_snapshot') {
       return const ClientActionOutcome(
         approved: false,
         status: 'error',
@@ -86,6 +88,54 @@ class ClientActionCoordinator {
             end: DateTime(endDate.year, endDate.month, endDate.day, 23, 59, 59),
           )
           .timeout(clientToolTimeout);
+
+      if (event.tool == 'get_schedule_and_tasks_snapshot') {
+        final includeReminders = event.args['include_overdue_reminders'] != false;
+        final reminderPayloads = <Map<String, Object?>>[];
+        if (includeReminders && reminderRepository != null) {
+          try {
+            final remPerm = await reminderRepository!
+                .getPermissionStatus()
+                .timeout(const Duration(seconds: 2));
+            if (remPerm.isGranted) {
+              final allRems = await reminderRepository!
+                  .listReminders(includeCompleted: false)
+                  .timeout(const Duration(seconds: 3));
+              final nowTime = DateTime.now();
+              for (final rem in allRems.take(20)) {
+                final due = rem.dueDate;
+                final isOverdue = due != null && due.isBefore(nowTime);
+                reminderPayloads.add({
+                  'id': rem.reminderId,
+                  'title': rem.title,
+                  'due_iso': due?.toIso8601String() ?? '',
+                  'is_overdue': isOverdue,
+                });
+              }
+            }
+          } catch (_) {
+            // 提醒事项采集失败不阻断日历快照
+          }
+        }
+        return ClientActionOutcome(
+          approved: true,
+          status: 'ok',
+          result: {
+            'timezone': 'Asia/Shanghai',
+            'events': [
+              for (final ev in events.take(30))
+                {
+                  'event_id': ev.eventId,
+                  'title': ev.title,
+                  'start_iso': ev.start.toIso8601String(),
+                  'end_iso': ev.end.toIso8601String(),
+                  'location': ev.location ?? '',
+                },
+            ],
+            'reminders': reminderPayloads,
+          },
+        );
+      }
 
       if (event.tool == 'search_calendar_events') {
         final query = (event.args['query']?.toString() ?? '').trim().toLowerCase();
@@ -167,10 +217,11 @@ class ClientActionCoordinator {
     }
   }
 
-  /// M4c：执行高危审批决策（拒绝=0次原生调用；批准=查本地幂等表保证至多执行 1 次原生写/改/删）。
+  /// M4c/M7b：执行高危审批决策（拒绝=0次原生调用；批准=查本地幂等表保证至多执行 1 次原生写/改/删或批量重排）。
   Future<ClientActionOutcome> executeApprovalDecision(
     ActionRequiredEvent event, {
     required bool approved,
+    Set<String>? selectedOpIds,
   }) async {
     if (!approved) {
       return const ClientActionOutcome(
@@ -195,7 +246,11 @@ class ClientActionCoordinator {
       }
     }
 
-    final future = _executeApprovedMutation(event, key);
+    final future = _executeApprovedMutation(
+      event,
+      key,
+      selectedOpIds: selectedOpIds,
+    );
     if (key.isNotEmpty) {
       _inFlightApprovals[key] = future;
     }
@@ -210,8 +265,9 @@ class ClientActionCoordinator {
 
   Future<ClientActionOutcome> _executeApprovedMutation(
     ActionRequiredEvent event,
-    String idemKey,
-  ) async {
+    String idemKey, {
+    Set<String>? selectedOpIds,
+  }) async {
     try {
       // M6b：写入系统提醒事项独立校验 Reminders 权限
       if (event.tool == 'create_reminder') {
@@ -339,6 +395,37 @@ class ClientActionCoordinator {
             idempotencyKey: idemKey.isNotEmpty ? idemKey : null,
           );
           payload = {'created': true, 'event_id': created.eventId};
+
+        case 'propose_reschedule_plan':
+          final plan = ReschedulePlanPayload.fromArgs(event.args);
+          final filteredOps = selectedOpIds == null
+              ? plan.operations
+              : plan.operations
+                    .where((op) => selectedOpIds.contains(op.opId))
+                    .toList(growable: false);
+          if (filteredOps.isEmpty) {
+            return const ClientActionOutcome(
+              approved: false,
+              status: 'cancelled',
+              result: {'message': '未勾选任何重排项'},
+            );
+          }
+          final executor = RescheduleExecutor(
+            calendarRepository: calendarRepository,
+            reminderRepository: reminderRepository,
+          );
+          final batchRes = await executor.execute(
+            operations: filteredOps,
+            baseIdempotencyKey: idemKey,
+          );
+          if (!batchRes.success) {
+            return ClientActionOutcome(
+              approved: true,
+              status: 'error',
+              result: batchRes.toJson(),
+            );
+          }
+          payload = batchRes.toJson();
 
         default:
           return ClientActionOutcome(
