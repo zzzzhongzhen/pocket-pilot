@@ -1,4 +1,6 @@
-"""M4b/M4c 客户端侧原生工具声明（由手机端执行，服务端通过 LangGraph interrupt 强制暂停协作）。"""
+"""M4b/M4c/M7 客户端侧原生工具声明（由手机端执行，服务端通过 LangGraph interrupt 强制暂停协作）。"""
+
+from typing import Any
 
 from langchain_core.tools import tool
 
@@ -90,13 +92,48 @@ def create_reminder(
     return f"CLIENT_APPROVAL_DEFERRED:reminder:{title}"
 
 
+@tool
+def get_schedule_and_tasks_snapshot(
+    start_date: str,
+    end_date: str,
+    include_overdue_reminders: bool = True,
+) -> str:
+    """一次性从手机本地采集目标日期区间的已有日历日程与逾期/今日提醒事项快照，供多步重排与冲突求解使用。
+
+    Args:
+        start_date: 开始日期，格式 YYYY-MM-DD
+        end_date: 结束日期，格式 YYYY-MM-DD
+        include_overdue_reminders: 是否包含未完成/逾期的系统提醒事项，默认 True
+    """
+    return f"CLIENT_TOOL_DEFERRED:snapshot:{start_date}..{end_date}"
+
+
+@tool
+def propose_reschedule_plan(
+    summary: str,
+    operations: list[dict[str, Any]],
+) -> str:
+    """提交一套完整的批量日程重排/多步行动方案，经服务端确定性约束校验器验算 0 冲突后，弹出手机端 Before/After 批量审批卡。
+
+    Args:
+        summary: 一句话概括本次重排方案的核心思路
+        operations: 变更操作列表，每项为字典，支持 op_type:
+            - move_event: {op_id, op_type, event_id, title, before_start_iso, before_end_iso, after_start_iso, after_end_iso, reason}
+            - create_event: {op_id, op_type, title, after_start_iso, after_end_iso, location, notes, reason}
+            - reschedule_reminder: {op_id, op_type, reminder_id, title, before_start_iso, after_start_iso, reason}
+    """
+    return f"CLIENT_BATCH_APPROVAL_DEFERRED:{len(operations)}"
+
+
 CLIENT_TOOLS = [
     get_calendar_free_slots,
     search_calendar_events,
+    get_schedule_and_tasks_snapshot,
     create_calendar_event,
     update_calendar_event,
     delete_calendar_event,
     create_reminder,
+    propose_reschedule_plan,
 ]
 CLIENT_TOOL_NAMES = {t.name for t in CLIENT_TOOLS}
 APPROVAL_REQUIRED_TOOL_NAMES = {
@@ -104,8 +141,10 @@ APPROVAL_REQUIRED_TOOL_NAMES = {
     "update_calendar_event",
     "delete_calendar_event",
     "create_reminder",
+    "propose_reschedule_plan",
 }
 HIGH_RISK_TOOL_NAMES = {
     "update_calendar_event",
     "delete_calendar_event",
+    "propose_reschedule_plan",
 }

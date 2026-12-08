@@ -19,6 +19,7 @@ from app.api.run_store import RunSession, run_event_store
 from app.schemas.chat import (
     CalendarSearchToolResult,
     ChatRequest,
+    DayScheduleSnapshotResult,
     FreeSlotsToolResult,
     ResumeRunRequest,
     SseEvent,
@@ -210,6 +211,23 @@ async def _run_graph_wave(
                             usage.get("output_tokens", completion_tokens) or completion_tokens
                         )
 
+                elif kind == "on_chain_end" and ev.get("name") in (
+                    "planner",
+                    "client_action",
+                    "verify_reschedule",
+                ):
+                    out = data.get("output")
+                    if isinstance(out, dict):
+                        steps = out.get("plan_steps")
+                        if isinstance(steps, list) and steps:
+                            await emit(
+                                "plan_update",
+                                {
+                                    "goal": str(out.get("plan_goal") or ""),
+                                    "steps": steps,
+                                },
+                            )
+
                 elif kind == "on_chain_end" and ev.get("name") == "chat":
                     # 兼容非流式模型或单测 FakeLLM：若本轮未触发 on_chat_model_stream，兜底输出完整 AIMessage 文本
                     if not saw_stream_delta:
@@ -239,6 +257,15 @@ async def _run_graph_wave(
 
             pending = await _extract_pending_interrupt(graph, config)
             if pending is not None:
+                pending_steps = pending.get("plan_steps")
+                if isinstance(pending_steps, list) and pending_steps:
+                    await emit(
+                        "plan_update",
+                        {
+                            "goal": str(pending.get("summary") or ""),
+                            "steps": pending_steps,
+                        },
+                    )
                 action_id = str(pending.get("action_id") or f"act_{uuid.uuid4().hex[:8]}")
                 idempotency_key = f"idem_{session.run_id}_{action_id}"
                 action_payload = {
@@ -393,6 +420,17 @@ async def resume_run_action(
             raise HTTPException(
                 status_code=422,
                 detail=f"calendar search payload invalid: {exc.errors()}",
+            ) from exc
+    elif tool_name == "get_schedule_and_tasks_snapshot" and resume_request.status == "ok":
+        try:
+            validated_snapshot = DayScheduleSnapshotResult.model_validate(
+                resume_request.result
+            )
+            sanitized_result = validated_snapshot.model_dump()
+        except ValidationError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"schedule snapshot payload invalid: {exc.errors()}",
             ) from exc
 
     start_cursor = await session.resume_from_action(resume_request.idempotency_key)

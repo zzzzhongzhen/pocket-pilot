@@ -34,13 +34,14 @@ class ChatRequest(BaseModel):
             cleaned.append(text)
         return cleaned
 
-# 允许推送给 Flutter 的 7 种结构化 SSE 事件类型（M4 增量新增 action_required）
+# 允许推送给 Flutter 的 8 种结构化 SSE 事件类型（M4 新增 action_required，M7 新增 plan_update）
 SseEventType = Literal[
     "status",           # 当前阶段提示，如 thinking / tool_calling / waiting_action
+    "plan_update",      # M7: Agent 多步规划与执行轨迹实时更新
     "tool_start",       # 开始调用某个工具（UI 展示工具卡片）
     "tool_end",         # 工具执行完毕（附简短结果摘要）
     "delta",            # 正文增量 token chunk
-    "action_required",  # M4: LangGraph interrupt 挂起，等待客户端执行脱敏工具或人工审批
+    "action_required",  # M4/M7: LangGraph interrupt 挂起，等待客户端执行脱敏工具或人工审批
     "error",            # 错误信息（限流/超时/异常）
     "done",             # 本轮结束（附 latency_ms、token 用量、source="cloud"）
 ]
@@ -84,6 +85,55 @@ class CalendarSearchToolResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     matches: list[CalendarEventMatchItem] = Field(default_factory=list)
+
+
+class ReminderSnapshotItem(BaseModel):
+    """M7 本地提醒事项快照单条结构。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(..., min_length=1)
+    title: str
+    due_iso: str = ""
+    is_overdue: bool = False
+
+
+class DayScheduleSnapshotResult(BaseModel):
+    """M7 端侧合并采集的日程与提醒事项只读快照。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    timezone: str = "Asia/Shanghai"
+    events: list[CalendarEventMatchItem] = Field(default_factory=list)
+    reminders: list[ReminderSnapshotItem] = Field(default_factory=list)
+
+
+class RescheduleOperation(BaseModel):
+    """M7 批量重排方案中的单条变更操作。"""
+
+    op_id: str = Field(..., min_length=1)
+    op_type: Literal["move_event", "create_event", "reschedule_reminder"]
+    event_id: str = ""
+    reminder_id: str = ""
+    title: str = Field(..., min_length=1)
+    before_start_iso: str = ""
+    before_end_iso: str = ""
+    after_start_iso: str = ""
+    after_end_iso: str = ""
+    location: str = ""
+    notes: str = ""
+    reason: str = ""
+
+
+class VerifyReport(BaseModel):
+    """M7 确定性日程约束校验器输出报告。"""
+
+    passed: bool
+    conflict_count: int = Field(default=0, ge=0)
+    preference_violations: int = Field(default=0, ge=0)
+    checked_event_count: int = Field(default=0, ge=0)
+    issues: list[str] = Field(default_factory=list)
+    badges: list[str] = Field(default_factory=list)
 
 
 class ResumeRunRequest(BaseModel):
