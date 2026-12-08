@@ -7,9 +7,11 @@ import '../models/calendar_event.dart';
 import '../models/local_model_info.dart';
 import '../models/reminder_item.dart';
 import '../providers/calendar_provider.dart';
+import '../providers/memory_provider.dart';
 import '../providers/reminder_provider.dart';
 import '../providers/settings_provider.dart';
 import '../providers/speech_provider.dart';
+import '../services/demo_scenario_seeder.dart';
 import '../services/local_llm_chat_engine.dart';
 import '../services/local_quality_benchmark.dart';
 import '../services/speech_repository.dart';
@@ -126,6 +128,10 @@ class SettingsPage extends ConsumerWidget {
               ),
             ),
           ),
+          const SizedBox(height: 16),
+          Text('演示剧本沙箱', style: theme.textTheme.titleMedium),
+          const SizedBox(height: 8),
+          const _DemoScenarioCard(),
         ],
       ),
     );
@@ -561,6 +567,123 @@ class _LocalQualityBenchmarkCardState
                   },
                   icon: const Icon(Icons.copy_rounded, size: 16),
                   label: const Text('复制评测 JSON'),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+
+class _DemoScenarioCard extends ConsumerStatefulWidget {
+  const _DemoScenarioCard();
+
+  @override
+  ConsumerState<_DemoScenarioCard> createState() => _DemoScenarioCardState();
+}
+
+class _DemoScenarioCardState extends ConsumerState<_DemoScenarioCard> {
+  bool _working = false;
+  String? _statusText;
+
+  Future<void> _loadDemo() async {
+    if (_working) return;
+    setState(() {
+      _working = true;
+      _statusText = null;
+    });
+    try {
+      final summary = await DemoScenarioSeeder.seed(
+        calendarRepository: ref.read(calendarRepositoryProvider),
+        reminderRepository: ref.read(reminderRepositoryProvider),
+        memoryRepository: ref.read(memoryRepositoryProvider),
+      );
+      await ref.read(calendarProvider.notifier).refresh();
+      await ref.read(reminderProvider.notifier).refresh();
+      await ref.read(memoryProvider.notifier).loadMemories();
+      if (!mounted) return;
+      setState(() {
+        _statusText =
+            '已加载演示剧本：${summary.eventsAffected} 条日程 · ${summary.remindersAffected} 条待办 · ${summary.memoriesAffected} 条偏好（均带 [Demo] 标记）';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _statusText = '加载演示剧本失败：$e');
+    } finally {
+      if (mounted) setState(() => _working = false);
+    }
+  }
+
+  Future<void> _clearDemo() async {
+    if (_working) return;
+    setState(() {
+      _working = true;
+      _statusText = null;
+    });
+    try {
+      final summary = await DemoScenarioSeeder.clear(
+        calendarRepository: ref.read(calendarRepositoryProvider),
+        reminderRepository: ref.read(reminderRepositoryProvider),
+        memoryRepository: ref.read(memoryRepositoryProvider),
+      );
+      await ref.read(calendarProvider.notifier).refresh();
+      await ref.read(reminderProvider.notifier).refresh();
+      await ref.read(memoryProvider.notifier).loadMemories();
+      if (!mounted) return;
+      setState(() {
+        _statusText =
+            '已清理演示数据：${summary.eventsAffected} 条日程 · ${summary.remindersAffected} 条待办 · ${summary.memoriesAffected} 条偏好';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _statusText = '清理演示数据失败：$e');
+    } finally {
+      if (mounted) setState(() => _working = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '一键写入冲突日程、逾期待办与晚间健身偏好（带 [Demo] 标记），回到首页点击「AI 智能重排今日冲突与待办」即可 30 秒复现高光演示；演示完可一键彻底还原。',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(
+                  child: FilledButton.icon(
+                    onPressed: _working ? null : _loadDemo,
+                    icon: const Icon(Icons.play_circle_outline_rounded, size: 18),
+                    label: const Text('加载演示剧本'),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                OutlinedButton.icon(
+                  onPressed: _working ? null : _clearDemo,
+                  icon: const Icon(Icons.cleaning_services_outlined, size: 17),
+                  label: const Text('一键清理'),
+                ),
+              ],
+            ),
+            if (_statusText != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                _statusText!,
+                style: theme.textTheme.labelSmall?.copyWith(
+                  color: theme.colorScheme.primary,
                 ),
               ),
             ],

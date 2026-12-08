@@ -14,12 +14,14 @@ import '../providers/settings_provider.dart';
 import '../providers/speech_provider.dart';
 import '../services/clipboard_intent_detector.dart';
 import '../services/deep_link_service.dart';
+import '../services/demo_scenario_seeder.dart';
 import '../services/message_display_sanitizer.dart';
 import '../services/morning_brief_analyzer.dart';
 import '../services/ocr_schedule_parser.dart';
 import '../widgets/markdown_message_text.dart';
 import '../widgets/multi_action_bundle_card.dart';
 import '../widgets/pilot_avatar_widget.dart';
+import '../widgets/plan_stepper_widget.dart';
 import '../widgets/reschedule_diff_card.dart';
 import '../widgets/today_overview_panel.dart';
 import 'notes_page.dart';
@@ -499,6 +501,11 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage>
                       onMorningBrief: () => ref
                           .read(chatProvider.notifier)
                           .generateMorningBrief(),
+                      onSmartReschedule: () => ref
+                          .read(chatProvider.notifier)
+                          .sendMessage(
+                            DemoScenarioSeeder.highlightReschedulePrompt,
+                          ),
                       onVoiceNote: () => ref
                           .read(speechProvider.notifier)
                           .toggleListening(
@@ -857,6 +864,11 @@ class _MessageBubble extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            if (!isUser && message.planSteps.isNotEmpty)
+              PlanStepperWidget(
+                steps: message.planSteps,
+                goal: message.planGoal,
+              ),
             for (final tool in message.toolCalls) _ToolCallTile(record: tool),
             if (message.text.isNotEmpty) ...[
               Builder(
@@ -1961,6 +1973,7 @@ class _WelcomeEmptyView extends StatelessWidget {
     required this.mode,
     required this.isBusy,
     required this.onMorningBrief,
+    required this.onSmartReschedule,
     required this.onVoiceNote,
     required this.onScreenshotOcr,
     required this.onQuickMemo,
@@ -1969,6 +1982,7 @@ class _WelcomeEmptyView extends StatelessWidget {
   final InferenceMode mode;
   final bool isBusy;
   final VoidCallback onMorningBrief;
+  final VoidCallback onSmartReschedule;
   final VoidCallback onVoiceNote;
   final VoidCallback onScreenshotOcr;
   final VoidCallback onQuickMemo;
@@ -1995,6 +2009,72 @@ class _WelcomeEmptyView extends StatelessWidget {
                   style: theme.textTheme.labelMedium?.copyWith(
                     color: colors.onSurfaceVariant,
                     fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.only(bottom: 10),
+                child: Material(
+                  color: colors.primaryContainer.withValues(alpha: 0.55),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14),
+                    side: BorderSide(
+                      color: colors.primary.withValues(alpha: 0.35),
+                    ),
+                  ),
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(14),
+                    onTap: isBusy ? null : onSmartReschedule,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 12,
+                      ),
+                      child: Row(
+                        children: [
+                          Container(
+                            width: 34,
+                            height: 34,
+                            decoration: BoxDecoration(
+                              color: colors.primary,
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: Icon(
+                              Icons.auto_fix_high_rounded,
+                              size: 18,
+                              color: colors.onPrimary,
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  'AI 智能重排今日冲突与待办',
+                                  style: theme.textTheme.titleSmall?.copyWith(
+                                    fontWeight: FontWeight.w700,
+                                    color: colors.onSurface,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  '多步校验 0 冲突 · 自动避开固定偏好 · 一键批量落地',
+                                  style: theme.textTheme.labelSmall?.copyWith(
+                                    color: colors.onSurfaceVariant,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          Icon(
+                            Icons.arrow_forward_ios_rounded,
+                            size: 14,
+                            color: colors.primary,
+                          ),
+                        ],
+                      ),
+                    ),
                   ),
                 ),
               ),
