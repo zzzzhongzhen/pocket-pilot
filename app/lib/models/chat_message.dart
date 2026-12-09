@@ -3,6 +3,7 @@ import '../services/multi_action_parser.dart';
 import '../services/ocr_schedule_parser.dart';
 import 'chat_event.dart';
 import 'private_note.dart';
+import 'routing_audit.dart';
 
 enum ChatRole { user, assistant }
 
@@ -86,6 +87,7 @@ class ChatMessage {
     this.multiActionBundle,
     this.planGoal,
     this.planSteps = const [],
+    this.routingAudit,
   });
 
   final String id;
@@ -130,6 +132,9 @@ class ChatMessage {
   final String? planGoal;
   final List<AgentPlanStep> planSteps;
 
+  /// M8a：端云智能路由与隐私拦截审计快照。
+  final RoutingAuditRecord? routingAudit;
+
   ChatMessage copyWith({
     String? text,
     List<ToolCallRecord>? toolCalls,
@@ -150,6 +155,7 @@ class ChatMessage {
     MultiActionBundleState? multiActionBundle,
     String? planGoal,
     List<AgentPlanStep>? planSteps,
+    RoutingAuditRecord? routingAudit,
   }) {
     return ChatMessage(
       id: id,
@@ -173,6 +179,7 @@ class ChatMessage {
       multiActionBundle: multiActionBundle ?? this.multiActionBundle,
       planGoal: planGoal ?? this.planGoal,
       planSteps: planSteps ?? this.planSteps,
+      routingAudit: routingAudit ?? this.routingAudit,
     );
   }
 }

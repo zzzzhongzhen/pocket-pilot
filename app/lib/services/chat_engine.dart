@@ -1,4 +1,5 @@
 import '../models/chat_event.dart';
+import '../models/routing_audit.dart';
 import 'hybrid_router.dart';
 import 'local_prompt_builder.dart';
 
@@ -11,6 +12,7 @@ class ChatStreamHandle {
     required this.cancel,
     this.routeDecision,
     this.recalledMemoriesFuture,
+    this.routingAuditFuture,
   });
 
   final Stream<SseEvent> stream;
@@ -23,6 +25,9 @@ class ChatStreamHandle {
 
   /// M3：本次对话前本地离线 RAG 异步召回的相关记忆/备忘摘要。
   final Future<List<String>>? recalledMemoriesFuture;
+
+  /// M8a：本次对话的端云路由与隐私拦截审计快照（供气泡顶部徽章与透视镜展示）。
+  final Future<RoutingAuditRecord>? routingAuditFuture;
 }
 
 /// 跨端统一推理引擎抽象（≈ Swift protocol）。

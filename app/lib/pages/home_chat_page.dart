@@ -23,6 +23,7 @@ import '../widgets/multi_action_bundle_card.dart';
 import '../widgets/pilot_avatar_widget.dart';
 import '../widgets/plan_stepper_widget.dart';
 import '../widgets/reschedule_diff_card.dart';
+import '../widgets/routing_inspector_sheet.dart';
 import '../widgets/today_overview_panel.dart';
 import 'notes_page.dart';
 import 'settings_page.dart';
@@ -864,6 +865,16 @@ class _MessageBubble extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            if (!isUser && message.routingAudit != null)
+              RoutingBadgeChip(
+                audit: message.routingAudit!,
+                tokensPerSecond: message.tokensPerSecond,
+                onTap: () => showRoutingInspectorSheet(
+                  context,
+                  audit: message.routingAudit!,
+                  message: message,
+                ),
+              ),
             if (!isUser && message.planSteps.isNotEmpty)
               PlanStepperWidget(
                 steps: message.planSteps,

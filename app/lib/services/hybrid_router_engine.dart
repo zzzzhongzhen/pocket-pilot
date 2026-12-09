@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import '../models/chat_event.dart';
 import '../models/local_model_info.dart';
+import '../models/routing_audit.dart';
 import '../storage/local_memory_store.dart';
 import '../storage/local_notes_store.dart';
 import 'chat_engine.dart';
@@ -70,6 +71,7 @@ class HybridRouterEngine implements ResumableChatEngine, ContextualChatEngine {
             confidence: 1.0,
             privacyLocked: true,
             latencyUs: 0,
+            ruleLayer: 'force-local',
           )
         : router.route(
             message,
@@ -80,6 +82,7 @@ class HybridRouterEngine implements ResumableChatEngine, ContextualChatEngine {
 
     final controller = StreamController<SseEvent>();
     final recalledCompleter = Completer<List<String>>();
+    final auditCompleter = Completer<RoutingAuditRecord>();
     Completer<void>? activeCompleter;
     StreamSubscription<SseEvent>? sub;
     ChatStreamHandle? innerHandle;
@@ -91,10 +94,26 @@ class HybridRouterEngine implements ResumableChatEngine, ContextualChatEngine {
       }
     }
 
+    void completeAudit(RoutingAuditRecord record) {
+      if (!auditCompleter.isCompleted) {
+        auditCompleter.complete(record);
+      }
+    }
+
     Future<void> cancel() async {
       if (isCancelled) return;
       isCancelled = true;
       completeRecalled(const []);
+      completeAudit(
+        RoutingAuditRecord(
+          target: decision.target,
+          ruleLayer: decision.ruleLayer,
+          reason: decision.reason,
+          latencyUs: decision.latencyUs,
+          complexityScore: decision.complexityScore,
+          privacyLocked: decision.privacyLocked,
+        ),
+      );
       await sub?.cancel();
       sub = null;
       await innerHandle?.cancel();
@@ -110,16 +129,26 @@ class HybridRouterEngine implements ResumableChatEngine, ContextualChatEngine {
 
     Future<void> run() async {
       final recalledSet = LinkedHashSet<String>.from(memoryContext);
+      var blockedNotesCount = 0;
+      var blockedPrivateMemCount = 0;
+      var ragBackend = '本地词法哈希';
       try {
-        final memories = await memoryRepository.listMemories(
-          includePrivate: useLocal,
+        final allMemories = await memoryRepository.listMemories(
+          includePrivate: true,
         );
+        final allNotes = await notesRepository.listNotes();
+        if (!useLocal) {
+          blockedNotesCount = allNotes.length;
+          blockedPrivateMemCount = allMemories.where((m) => m.isPrivate).length;
+        }
+        final memories = useLocal
+            ? allMemories
+            : allMemories.where((m) => !m.isPrivate).toList(growable: false);
         final corpus = <RagDocument>[
           for (final m in memories) RagDocument.fromMemory(m),
         ];
         if (useLocal) {
-          final notes = await notesRepository.listNotes();
-          for (final n in notes) {
+          for (final n in allNotes) {
             corpus.add(RagDocument.fromNote(n));
           }
         }
@@ -137,6 +166,7 @@ class HybridRouterEngine implements ResumableChatEngine, ContextualChatEngine {
             );
             neuralModelId = embRecord.spec.id;
             neuralEmbedder = bridge!.embedText;
+            ragBackend = 'bge-small-zh-v1.5 神经向量';
           } catch (_) {
             // 原生 Embedding 未就绪时静默降级为 N-gram 特征哈希向量
             neuralModelId = null;
@@ -180,6 +210,20 @@ class HybridRouterEngine implements ResumableChatEngine, ContextualChatEngine {
 
       final recalledList = recalledSet.toList(growable: false);
       completeRecalled(recalledList);
+      completeAudit(
+        RoutingAuditRecord(
+          target: decision.target,
+          ruleLayer: decision.ruleLayer,
+          reason: decision.reason,
+          latencyUs: decision.latencyUs,
+          complexityScore: decision.complexityScore,
+          privacyLocked: decision.privacyLocked,
+          blockedPrivateNotesCount: blockedNotesCount,
+          blockedPrivateMemoriesCount: blockedPrivateMemCount,
+          uploadedMemorySnippets: useLocal ? const [] : recalledList,
+          ragBackend: ragBackend,
+        ),
+      );
 
       if (isCancelled || controller.isClosed) return;
 
@@ -233,6 +277,7 @@ class HybridRouterEngine implements ResumableChatEngine, ContextualChatEngine {
       cancel: cancel,
       routeDecision: decision,
       recalledMemoriesFuture: recalledCompleter.future,
+      routingAuditFuture: auditCompleter.future,
     );
   }
 

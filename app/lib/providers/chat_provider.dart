@@ -8,6 +8,7 @@ import '../models/chat_event.dart';
 import '../models/chat_message.dart';
 import '../models/local_model_info.dart';
 import '../models/private_note.dart';
+import '../models/routing_audit.dart';
 import '../models/reminder_item.dart';
 import '../models/user_memory.dart';
 import '../services/brief_weather_client.dart';
@@ -253,9 +254,32 @@ class ChatNotifier extends Notifier<ChatState> {
       );
 
       if (handle.routeDecision != null) {
+        final rd = handle.routeDecision!;
         _updateMessage(
           assistantId,
-          (msg) => msg.copyWith(routeReason: handle.routeDecision!.reason),
+          (msg) => msg.copyWith(
+            routeReason: rd.reason,
+            routingAudit: RoutingAuditRecord(
+              target: rd.target,
+              ruleLayer: rd.ruleLayer,
+              reason: rd.reason,
+              latencyUs: rd.latencyUs,
+              complexityScore: rd.complexityScore,
+              privacyLocked: rd.privacyLocked,
+            ),
+          ),
+        );
+      }
+
+      final auditFuture = handle.routingAuditFuture;
+      if (auditFuture != null) {
+        unawaited(
+          auditFuture.then((audit) {
+            _updateMessage(
+              assistantId,
+              (msg) => msg.copyWith(routingAudit: audit),
+            );
+          }),
         );
       }
 
