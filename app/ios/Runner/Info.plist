@@ -56,6 +56,8 @@
 	</array>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>PocketPilot 需要访问您的麦克风，以便通过语音快捷记录日程、备忘或提问。</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>PocketPilot 需要读取您的系统截屏相册，用于 100% 离线提取截图文字并建立本地「截忆」索引与自动记账，原图绝不上传云端。</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>PocketPilot 使用苹果语音识别将您说的话实时转为文字，优先在手机本地离线识别。</string>
 	<key>UIApplicationSceneManifest</key>

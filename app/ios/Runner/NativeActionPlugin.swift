@@ -1,6 +1,7 @@
 import AVFoundation
 import EventKit
 import Flutter
+import Photos
 import PhotosUI
 import Speech
 import UIKit
@@ -121,6 +122,9 @@ final class NativeActionPlugin: NSObject, FlutterPlugin, FlutterStreamHandler, P
 
     case "pickAndRecognizeText":
       handlePickAndRecognizeText(call: call, result: result)
+
+    case "fetchRecentScreenshots":
+      handleFetchRecentScreenshots(call: call, result: result)
 
     case "getSpeechPermissionStatus":
       result(currentSpeechPermissionString())
@@ -626,6 +630,138 @@ final class NativeActionPlugin: NSObject, FlutterPlugin, FlutterStreamHandler, P
         )
       }
     }
+  }
+
+  /// M9b：离线批量读取系统截屏相册（仅在本地执行 Vision OCR 与缩略图缓存，原图不上传）。
+  private func handleFetchRecentScreenshots(
+    call: FlutterMethodCall,
+    result: @escaping FlutterResult
+  ) {
+    let args = call.arguments as? [String: Any]
+    let limit = max(1, min(50, (args?["limit"] as? Int) ?? 15))
+    let sinceEpochMs = (args?["sinceEpochMs"] as? NSNumber)?.doubleValue ?? 0
+
+    let processAuthorized: () -> Void = {
+      self.ocrQueue.async {
+        let collections = PHAssetCollection.fetchAssetCollections(
+          with: .smartAlbum,
+          subtype: .smartAlbumScreenshots,
+          options: nil
+        )
+        guard let screenshotAlbum = collections.firstObject else {
+          DispatchQueue.main.async {
+            result(["granted": true, "items": []])
+          }
+          return
+        }
+
+        let fetchOptions = PHFetchOptions()
+        fetchOptions.sortDescriptors = [
+          NSSortDescriptor(key: "creationDate", ascending: false)
+        ]
+        fetchOptions.fetchLimit = limit
+        if sinceEpochMs > 0 {
+          let sinceDate = Date(timeIntervalSince1970: sinceEpochMs / 1000.0)
+          fetchOptions.predicate = NSPredicate(format: "creationDate > %@", sinceDate as NSDate)
+        }
+
+        let assets = PHAsset.fetchAssets(in: screenshotAlbum, options: fetchOptions)
+        let imageManager = PHImageManager.default()
+        let reqOptions = PHImageRequestOptions()
+        reqOptions.isSynchronous = true
+        reqOptions.deliveryMode = .highQualityFormat
+        reqOptions.isNetworkAccessAllowed = false
+
+        var items: [[String: Any]] = []
+        let tempDir = URL(fileURLWithPath: NSTemporaryDirectory())
+
+        assets.enumerateObjects { asset, _, _ in
+          var extractedImage: UIImage?
+          let targetSize = CGSize(width: 1200, height: 2600)
+          imageManager.requestImage(
+            for: asset,
+            targetSize: targetSize,
+            contentMode: .aspectFit,
+            options: reqOptions
+          ) { img, _ in
+            extractedImage = img
+          }
+          guard let image = extractedImage, let cgImage = image.cgImage else {
+            return
+          }
+
+          let ocrText = self.recognizeTextSync(cgImage: cgImage)
+          let thumbFile = tempDir.appendingPathComponent(
+            "shot_\(asset.localIdentifier.replacingOccurrences(of: "/", with: "_")).jpg"
+          )
+          var thumbPath = ""
+          if let jpeg = image.jpegData(compressionQuality: 0.72) {
+            try? jpeg.write(to: thumbFile, options: .atomic)
+            thumbPath = thumbFile.path
+          }
+          let capturedAtMs = Int((asset.creationDate ?? Date()).timeIntervalSince1970 * 1000.0)
+          items.append([
+            "assetId": asset.localIdentifier,
+            "capturedAtMs": capturedAtMs,
+            "thumbnailPath": thumbPath,
+            "ocrText": ocrText,
+            "width": asset.pixelWidth,
+            "height": asset.pixelHeight,
+          ])
+        }
+
+        DispatchQueue.main.async {
+          result(["granted": true, "items": items])
+        }
+      }
+    }
+
+    let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+    if status == .authorized || status == .limited {
+      processAuthorized()
+    } else if status == .notDetermined {
+      PHPhotoLibrary.requestAuthorization(for: .readWrite) { newStatus in
+        if newStatus == .authorized || newStatus == .limited {
+          processAuthorized()
+        } else {
+          DispatchQueue.main.async {
+            result(["granted": false, "items": []])
+          }
+        }
+      }
+    } else {
+      result(["granted": false, "items": []])
+    }
+  }
+
+  private func recognizeTextSync(cgImage: CGImage) -> String {
+    var recognizedLines: [String] = []
+    let request = VNRecognizeTextRequest { req, _ in
+      let rawObservations = (req.results as? [VNRecognizedTextObservation]) ?? []
+      let filtered = rawObservations.filter { obs in
+        let midY = obs.boundingBox.origin.y + obs.boundingBox.size.height * 0.5
+        return midY <= 0.94 && midY >= 0.04
+      }
+      let observations = filtered.isEmpty ? rawObservations : filtered
+      let sorted = observations.sorted { lhs, rhs in
+        if abs(lhs.boundingBox.origin.y - rhs.boundingBox.origin.y) > 0.02 {
+          return lhs.boundingBox.origin.y > rhs.boundingBox.origin.y
+        }
+        return lhs.boundingBox.origin.x < rhs.boundingBox.origin.x
+      }
+      for obs in sorted {
+        if let top = obs.topCandidates(1).first {
+          let s = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
+          if !s.isEmpty { recognizedLines.append(s) }
+        }
+      }
+    }
+    request.recognitionLevel = .accurate
+    request.usesLanguageCorrection = true
+    request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+    let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+    try? handler.perform([request])
+    return recognizedLines.joined(separator: "\n")
   }
 
   private func topViewController() -> UIViewController? {

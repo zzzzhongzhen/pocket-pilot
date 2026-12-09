@@ -17,13 +17,43 @@ class OcrResult {
   final double confidence;
 }
 
+/// M9b · 从 iOS 截屏相册离线提取的单条截图 OCR 载体。
+class RawScreenshotItem {
+  const RawScreenshotItem({
+    required this.assetId,
+    required this.capturedAt,
+    required this.ocrText,
+    this.thumbnailPath = '',
+  });
+
+  final String assetId;
+  final DateTime capturedAt;
+  final String ocrText;
+  final String thumbnailPath;
+}
+
+class ScreenshotBatchResult {
+  const ScreenshotBatchResult({
+    required this.granted,
+    required this.items,
+  });
+
+  final bool granted;
+  final List<RawScreenshotItem> items;
+}
+
 /// 端侧离线 OCR 抽象接口：
-/// - iOS 走 Apple Vision (`VNRecognizeTextRequest`) + `PHPickerViewController`；
+/// - iOS 走 Apple Vision (`VNRecognizeTextRequest`) + `PHPickerViewController` / `PHAssetCollection`；
 /// - 单元测试走 [FakeOcrRepository]；
 /// - 全流程 100% 离线，严禁上传原图至任何网络请求。
 abstract interface class OcrRepository {
   Future<OcrResult> pickAndRecognizeText({
     List<String> languages = const ['zh-Hans', 'zh-Hant', 'en-US'],
+  });
+
+  Future<ScreenshotBatchResult> fetchRecentScreenshots({
+    int limit = 15,
+    DateTime? since,
   });
 }
 
@@ -65,17 +95,71 @@ class MethodChannelOcrRepository implements OcrRepository {
       );
     }
   }
+
+  @override
+  Future<ScreenshotBatchResult> fetchRecentScreenshots({
+    int limit = 15,
+    DateTime? since,
+  }) async {
+    try {
+      final raw = await _channel.invokeMethod<Map<Object?, Object?>>(
+        'fetchRecentScreenshots',
+        {
+          'limit': limit,
+          if (since != null) 'sinceEpochMs': since.millisecondsSinceEpoch,
+        },
+      );
+      if (raw == null) {
+        return const ScreenshotBatchResult(granted: false, items: []);
+      }
+      final map = Map<String, Object?>.from(raw);
+      final granted = map['granted'] == true;
+      final rawItems = (map['items'] as List<Object?>?) ?? const [];
+      final items = rawItems.whereType<Map<Object?, Object?>>().map((itemRaw) {
+        final item = Map<String, Object?>.from(itemRaw);
+        return RawScreenshotItem(
+          assetId: item['assetId']?.toString() ?? '',
+          capturedAt: DateTime.fromMillisecondsSinceEpoch(
+            (item['capturedAtMs'] as num?)?.toInt() ??
+                DateTime.now().millisecondsSinceEpoch,
+          ),
+          ocrText: item['ocrText']?.toString() ?? '',
+          thumbnailPath: item['thumbnailPath']?.toString() ?? '',
+        );
+      }).toList();
+      return ScreenshotBatchResult(granted: granted, items: items);
+    } on MissingPluginException {
+      return const ScreenshotBatchResult(granted: false, items: []);
+    } on PlatformException catch (e) {
+      throw NativeActionException(
+        e.code.isNotEmpty ? e.code : 'SCREENSHOT_SYNC_FAILED',
+        e.message ?? '读取系统截屏相册失败。',
+      );
+    }
+  }
 }
 
 class FakeOcrRepository implements OcrRepository {
-  FakeOcrRepository({required this.nextResult});
+  FakeOcrRepository({
+    required this.nextResult,
+    this.nextBatch = const ScreenshotBatchResult(granted: true, items: []),
+  });
 
   OcrResult nextResult;
+  ScreenshotBatchResult nextBatch;
 
   @override
   Future<OcrResult> pickAndRecognizeText({
     List<String> languages = const ['zh-Hans', 'zh-Hant', 'en-US'],
   }) async {
     return nextResult;
+  }
+
+  @override
+  Future<ScreenshotBatchResult> fetchRecentScreenshots({
+    int limit = 15,
+    DateTime? since,
+  }) async {
+    return nextBatch;
   }
 }
