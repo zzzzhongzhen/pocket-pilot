@@ -1,34 +1,40 @@
 import 'package:material_ui/material_ui.dart';
 
-/// M5d · 清爽极简效率风设计语言（浅灰画布 + 纯白微边框卡片 + 靛蓝主色，自动适配深色模式）。
+/// M9 · Google App 极简纯白风格设计语言（纯白底色 + #F8F9FA 柔和容器 + Google Blue 主色，拒绝霓虹渐变与 AI 炫光）。
 class AppTheme {
   const AppTheme._();
 
-  static const Color _indigoPrimary = Color(0xFF4F46E5);
-  static const Color _indigoDarkPrimary = Color(0xFF818CF8);
+  static const Color _googleBlue = Color(0xFF1A73E8);
+  static const Color _googleBlueDark = Color(0xFF8AB4F8);
 
-  static const Color _lightCanvas = Color(0xFFF6F7FB);
+  static const Color _lightCanvas = Color(0xFFFFFFFF);
   static const Color _lightSurface = Color(0xFFFFFFFF);
-  static const Color _lightOutline = Color(0xFFE5E7EB);
+  static const Color _lightOutline = Color(0xFFDADCE0);
 
-  static const Color _darkCanvas = Color(0xFF0F1117);
-  static const Color _darkSurface = Color(0xFF181B24);
-  static const Color _darkOutline = Color(0xFF282D3B);
+  static const Color _darkCanvas = Color(0xFF131314);
+  static const Color _darkSurface = Color(0xFF1E1F20);
+  static const Color _darkOutline = Color(0xFF3C4043);
 
   static ThemeData light() {
     final base = ColorScheme.fromSeed(
-      seedColor: _indigoPrimary,
+      seedColor: _googleBlue,
       brightness: Brightness.light,
-      primary: _indigoPrimary,
+      primary: _googleBlue,
       surface: _lightSurface,
     );
     final scheme = base.copyWith(
+      primary: _googleBlue,
+      onPrimary: Colors.white,
+      primaryContainer: const Color(0xFFE8F0FE),
+      onPrimaryContainer: const Color(0xFF174EA6),
+      secondary: const Color(0xFF5F6368),
       surface: _lightSurface,
       surfaceContainerLowest: _lightSurface,
-      surfaceContainerLow: const Color(0xFFFAFBFD),
-      surfaceContainer: const Color(0xFFF3F4F8),
-      surfaceContainerHigh: const Color(0xFFECEEF5),
-      surfaceContainerHighest: const Color(0xFFE6E9F2),
+      surfaceContainerLow: const Color(0xFFF8F9FA),
+      surfaceContainer: const Color(0xFFF1F3F4),
+      surfaceContainerHigh: const Color(0xFFE8EAED),
+      surfaceContainerHighest: const Color(0xFFE0E2E7),
+      outline: const Color(0xFF747775),
       outlineVariant: _lightOutline,
     );
     return _buildTheme(
@@ -40,18 +46,18 @@ class AppTheme {
 
   static ThemeData dark() {
     final base = ColorScheme.fromSeed(
-      seedColor: _indigoDarkPrimary,
+      seedColor: _googleBlueDark,
       brightness: Brightness.dark,
-      primary: _indigoDarkPrimary,
+      primary: _googleBlueDark,
       surface: _darkSurface,
     );
     final scheme = base.copyWith(
       surface: _darkSurface,
-      surfaceContainerLowest: const Color(0xFF12151D),
+      surfaceContainerLowest: _darkCanvas,
       surfaceContainerLow: _darkSurface,
-      surfaceContainer: const Color(0xFF1E222E),
-      surfaceContainerHigh: const Color(0xFF242938),
-      surfaceContainerHighest: const Color(0xFF2B3142),
+      surfaceContainer: const Color(0xFF28292A),
+      surfaceContainerHigh: const Color(0xFF303134),
+      surfaceContainerHighest: const Color(0xFF3C4043),
       outlineVariant: _darkOutline,
     );
     return _buildTheme(

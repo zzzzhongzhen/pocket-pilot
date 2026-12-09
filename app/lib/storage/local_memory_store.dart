@@ -44,7 +44,7 @@ class PocketPilotLocalDb {
     final dbPath = p.join(dbDir, 'pocket_pilot_local.db');
     return openDatabase(
       dbPath,
-      version: 4,
+      version: 5,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE IF NOT EXISTS private_notes (
@@ -63,6 +63,7 @@ class PocketPilotLocalDb {
         );
         await _createMemoriesTable(db);
         await _createExecutedActionsTable(db);
+        await _createM9LedgerAndShotsTables(db);
       },
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 2) {
@@ -86,6 +87,9 @@ class PocketPilotLocalDb {
         }
         if (oldVersion < 4) {
           await _createExecutedActionsTable(db);
+        }
+        if (oldVersion < 5) {
+          await _createM9LedgerAndShotsTables(db);
         }
       },
     );
@@ -137,6 +141,64 @@ Future<void> _createExecutedActionsTable(Database db) async {
       created_at INTEGER NOT NULL
     )
   ''');
+}
+
+Future<void> _createM9LedgerAndShotsTables(Database db) async {
+  await db.execute('''
+    CREATE TABLE IF NOT EXISTS ledger_entries (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      type TEXT NOT NULL,
+      amount REAL NOT NULL,
+      merchant TEXT NOT NULL,
+      category TEXT NOT NULL,
+      occurred_at INTEGER NOT NULL,
+      address TEXT NOT NULL DEFAULT '',
+      note TEXT NOT NULL DEFAULT '',
+      screenshot_id INTEGER,
+      source TEXT NOT NULL DEFAULT 'manual',
+      is_demo INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL
+    )
+  ''');
+  await db.execute(
+    'CREATE INDEX IF NOT EXISTS idx_ledger_occurred_at '
+    'ON ledger_entries(occurred_at DESC)',
+  );
+  await db.execute('''
+    CREATE TABLE IF NOT EXISTS financial_profile (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      monthly_budget REAL NOT NULL,
+      available_savings REAL NOT NULL,
+      fixed_monthly_expense REAL NOT NULL,
+      savings_goal REAL NOT NULL,
+      category_budgets_json TEXT NOT NULL DEFAULT '{}',
+      updated_at INTEGER NOT NULL
+    )
+  ''');
+  await db.execute('''
+    CREATE TABLE IF NOT EXISTS shot_memories (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      asset_id TEXT,
+      image_path TEXT NOT NULL DEFAULT '',
+      ocr_text TEXT NOT NULL,
+      summary TEXT NOT NULL,
+      category TEXT NOT NULL,
+      tags TEXT NOT NULL DEFAULT '',
+      captured_at INTEGER NOT NULL,
+      linked_ledger_id INTEGER,
+      embedding BLOB,
+      embedding_model TEXT,
+      is_demo INTEGER NOT NULL DEFAULT 0
+    )
+  ''');
+  await db.execute(
+    'CREATE UNIQUE INDEX IF NOT EXISTS idx_shot_memories_asset_id '
+    'ON shot_memories(asset_id) WHERE asset_id IS NOT NULL',
+  );
+  await db.execute(
+    'CREATE INDEX IF NOT EXISTS idx_shot_memories_captured_at '
+    'ON shot_memories(captured_at DESC)',
+  );
 }
 
 /// M4c 本地幂等执行记录：防止双击确认或弱网重放导致二次改删原生日历。
