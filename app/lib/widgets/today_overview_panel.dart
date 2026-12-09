@@ -4,6 +4,7 @@ import '../models/calendar_event.dart';
 import '../models/local_model_info.dart';
 import '../services/morning_brief_analyzer.dart';
 import 'pilot_avatar_widget.dart';
+import 'today_timeline_strip.dart';
 
 /// M6a · 首页实时「今日总览台」：
 /// 打开首页即呈现高清动态 AI 管家形象、个性化问候与「日程 / 待办提醒 / 天气」三联概览；
@@ -24,6 +25,7 @@ class TodayOverviewPanel extends StatelessWidget {
     required this.onTapBrief,
     required this.onTapSchedule,
     required this.onTapReminders,
+    this.onResolveConflicts,
   });
 
   final InferenceMode mode;
@@ -39,6 +41,7 @@ class TodayOverviewPanel extends StatelessWidget {
   final VoidCallback onTapBrief;
   final VoidCallback onTapSchedule;
   final VoidCallback onTapReminders;
+  final VoidCallback? onResolveConflicts;
 
   @override
   Widget build(BuildContext context) {
@@ -236,6 +239,13 @@ class TodayOverviewPanel extends StatelessWidget {
                 ),
               ],
             ),
+            if (todayEvents.isNotEmpty)
+              TodayTimelineStrip(
+                events: todayEvents,
+                conflicts: conflicts,
+                onResolveConflicts: onResolveConflicts,
+                onTapEvent: onTapSchedule,
+              ),
           ],
         ),
       ),

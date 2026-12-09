@@ -493,6 +493,13 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage>
               },
               onTapSchedule: () => openNotes(0),
               onTapReminders: () => openNotes(3),
+              onResolveConflicts: chatState.isBusy
+                  ? null
+                  : () => ref
+                        .read(chatProvider.notifier)
+                        .sendMessage(
+                          DemoScenarioSeeder.highlightReschedulePrompt,
+                        ),
             ),
             Expanded(
               child: chatState.messages.isEmpty
