@@ -514,6 +514,11 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage>
                           .sendMessage(
                             DemoScenarioSeeder.highlightReschedulePrompt,
                           ),
+                      onPrivacyQuery: () => ref
+                          .read(chatProvider.notifier)
+                          .sendMessage(
+                            DemoScenarioSeeder.highlightPrivacyPrompt,
+                          ),
                       onVoiceNote: () => ref
                           .read(speechProvider.notifier)
                           .toggleListening(
@@ -1992,6 +1997,7 @@ class _WelcomeEmptyView extends StatelessWidget {
     required this.isBusy,
     required this.onMorningBrief,
     required this.onSmartReschedule,
+    required this.onPrivacyQuery,
     required this.onVoiceNote,
     required this.onScreenshotOcr,
     required this.onQuickMemo,
@@ -2001,6 +2007,7 @@ class _WelcomeEmptyView extends StatelessWidget {
   final bool isBusy;
   final VoidCallback onMorningBrief;
   final VoidCallback onSmartReschedule;
+  final VoidCallback onPrivacyQuery;
   final VoidCallback onVoiceNote;
   final VoidCallback onScreenshotOcr;
   final VoidCallback onQuickMemo;
@@ -2021,9 +2028,9 @@ class _WelcomeEmptyView extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             children: [
               Padding(
-                padding: const EdgeInsets.only(left: 2, bottom: 10),
+                padding: const EdgeInsets.only(left: 2, bottom: 8),
                 child: Text(
-                  '快捷行动',
+                  '端云协同 · 30 秒对比体验',
                   style: theme.textTheme.labelMedium?.copyWith(
                     color: colors.onSurfaceVariant,
                     fontWeight: FontWeight.w600,
@@ -2031,53 +2038,57 @@ class _WelcomeEmptyView extends StatelessWidget {
                 ),
               ),
               Padding(
-                padding: const EdgeInsets.only(bottom: 10),
-                child: Material(
-                  color: colors.primaryContainer.withValues(alpha: 0.55),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(14),
-                    side: BorderSide(
-                      color: colors.primary.withValues(alpha: 0.35),
-                    ),
-                  ),
-                  child: InkWell(
-                    borderRadius: BorderRadius.circular(14),
-                    onTap: isBusy ? null : onSmartReschedule,
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 14,
-                        vertical: 12,
-                      ),
-                      child: Row(
-                        children: [
-                          Container(
-                            width: 34,
-                            height: 34,
-                            decoration: BoxDecoration(
-                              color: colors.primary,
-                              borderRadius: BorderRadius.circular(10),
-                            ),
-                            child: Icon(
-                              Icons.auto_fix_high_rounded,
-                              size: 18,
-                              color: colors.onPrimary,
-                            ),
+                padding: const EdgeInsets.only(bottom: 12),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Material(
+                        color: theme.brightness == Brightness.dark
+                            ? const Color(0xFF0F766E).withValues(alpha: 0.2)
+                            : const Color(0xFFECFDF5),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(14),
+                          side: BorderSide(
+                            color: const Color(
+                              0xFF0F766E,
+                            ).withValues(alpha: 0.35),
                           ),
-                          const SizedBox(width: 12),
-                          Expanded(
+                        ),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(14),
+                          onTap: isBusy ? null : onPrivacyQuery,
+                          child: Padding(
+                            padding: const EdgeInsets.all(12),
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                Text(
-                                  'AI 智能重排今日冲突与待办',
-                                  style: theme.textTheme.titleSmall?.copyWith(
-                                    fontWeight: FontWeight.w700,
-                                    color: colors.onSurface,
-                                  ),
+                                Row(
+                                  children: [
+                                    const Icon(
+                                      Icons.verified_user_rounded,
+                                      size: 16,
+                                      color: Color(0xFF0F766E),
+                                    ),
+                                    const SizedBox(width: 5),
+                                    Expanded(
+                                      child: Text(
+                                        '端侧隐私秒查',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: theme.textTheme.titleSmall
+                                            ?.copyWith(
+                                              fontWeight: FontWeight.w700,
+                                              color: const Color(0xFF0F766E),
+                                            ),
+                                      ),
+                                    ),
+                                  ],
                                 ),
-                                const SizedBox(height: 2),
+                                const SizedBox(height: 4),
                                 Text(
-                                  '多步校验 0 冲突 · 自动避开固定偏好 · 一键批量落地',
+                                  '查门禁/WiFi · 0 字节上传',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
                                   style: theme.textTheme.labelSmall?.copyWith(
                                     color: colors.onSurfaceVariant,
                                   ),
@@ -2085,14 +2096,74 @@ class _WelcomeEmptyView extends StatelessWidget {
                               ],
                             ),
                           ),
-                          Icon(
-                            Icons.arrow_forward_ios_rounded,
-                            size: 14,
-                            color: colors.primary,
-                          ),
-                        ],
+                        ),
                       ),
                     ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Material(
+                        color: colors.primaryContainer.withValues(alpha: 0.55),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(14),
+                          side: BorderSide(
+                            color: colors.primary.withValues(alpha: 0.35),
+                          ),
+                        ),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(14),
+                          onTap: isBusy ? null : onSmartReschedule,
+                          child: Padding(
+                            padding: const EdgeInsets.all(12),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    Icon(
+                                      Icons.auto_fix_high_rounded,
+                                      size: 16,
+                                      color: colors.primary,
+                                    ),
+                                    const SizedBox(width: 5),
+                                    Expanded(
+                                      child: Text(
+                                        '端云智能重排',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: theme.textTheme.titleSmall
+                                            ?.copyWith(
+                                              fontWeight: FontWeight.w700,
+                                              color: colors.primary,
+                                            ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 4),
+                                Text(
+                                  '0 冲突验算 · 刷新时间轴',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: theme.textTheme.labelSmall?.copyWith(
+                                    color: colors.onSurfaceVariant,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.only(left: 2, bottom: 10),
+                child: Text(
+                  '快捷行动',
+                  style: theme.textTheme.labelMedium?.copyWith(
+                    color: colors.onSurfaceVariant,
+                    fontWeight: FontWeight.w600,
                   ),
                 ),
               ),

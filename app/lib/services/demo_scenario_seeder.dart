@@ -2,6 +2,7 @@ import '../models/calendar_event.dart';
 import '../models/reminder_item.dart';
 import '../models/user_memory.dart';
 import '../storage/local_memory_store.dart';
+import '../storage/local_notes_store.dart';
 import 'calendar_repository.dart';
 import 'reminder_repository.dart';
 
@@ -11,6 +12,7 @@ class DemoSeedSummary {
     required this.eventsAffected,
     required this.remindersAffected,
     required this.memoriesAffected,
+    this.notesAffected = 0,
     this.calendarSkipped = false,
     this.reminderSkipped = false,
   });
@@ -18,6 +20,7 @@ class DemoSeedSummary {
   final int eventsAffected;
   final int remindersAffected;
   final int memoriesAffected;
+  final int notesAffected;
   final bool calendarSkipped;
   final bool reminderSkipped;
 }
@@ -28,21 +31,26 @@ class DemoScenarioSeeder {
 
   static const String demoTag = '[Demo]';
 
-  /// 一键高光演示指令：触发多步快照采集 → 冲突求解 → 确定性校验器验算 → Before/After 批量重排审批。
+  /// 一键高光演示指令（端云协同）：触发多步快照采集 → 冲突求解 → 确定性校验器验算 → Before/After 批量重排审批。
   static const String highlightReschedulePrompt =
       '今天下午 3 点临时加了个 2 小时的架构评审，帮我把冲突的日程和逾期待办重新排好，注意避开我晚上健身';
 
-  /// 幂等注入一套逼真的冲突日程 + 逾期待办 + 个人长期偏好（先清理旧 Demo 数据避免重复叠加）。
+  /// 一键高光演示指令（纯端侧隐私）：命中 L1 隐私红线，本地检索私密备忘，0 字节上传云端。
+  static const String highlightPrivacyPrompt = '帮我查下家里门禁和 WiFi 密码';
+
+  /// 幂等注入一套逼真的冲突日程 + 逾期待办 + 个人长期偏好 + 本地私密备忘（先清理旧 Demo 数据避免重复叠加）。
   static Future<DemoSeedSummary> seed({
     required CalendarRepository calendarRepository,
     required ReminderRepository reminderRepository,
     required LocalMemoryRepository memoryRepository,
+    LocalNotesRepository? notesRepository,
     DateTime? now,
   }) async {
     await clear(
       calendarRepository: calendarRepository,
       reminderRepository: reminderRepository,
       memoryRepository: memoryRepository,
+      notesRepository: notesRepository,
       now: now,
     );
 
@@ -147,20 +155,31 @@ class DemoScenarioSeeder {
       memoriesCreated += 1;
     }
 
+    var notesCreated = 0;
+    if (notesRepository != null) {
+      await notesRepository.addNote(
+        content: '$demoTag 家里备用门禁密码提示：宠物生日后四位；客厅 WiFi 密码：Pilot2026（仅存本地，绝不上传云端）',
+        tags: const ['隐私', 'Demo'],
+      );
+      notesCreated += 1;
+    }
+
     return DemoSeedSummary(
       eventsAffected: eventsCreated,
       remindersAffected: remindersCreated,
       memoriesAffected: memoriesCreated,
+      notesAffected: notesCreated,
       calendarSkipped: calSkipped,
       reminderSkipped: remSkipped,
     );
   }
 
-  /// 仅清理带 `[Demo]` 标记的测试数据，100% 保留用户真实日程、提醒与记忆。
+  /// 仅清理带 `[Demo]` 标记的测试数据，100% 保留用户真实日程、提醒、私密备忘与记忆。
   static Future<DemoSeedSummary> clear({
     required CalendarRepository calendarRepository,
     required ReminderRepository reminderRepository,
     required LocalMemoryRepository memoryRepository,
+    LocalNotesRepository? notesRepository,
     DateTime? now,
   }) async {
     final base = now ?? DateTime.now();
@@ -211,10 +230,22 @@ class DemoScenarioSeeder {
       }
     }
 
+    var notesDeleted = 0;
+    if (notesRepository != null) {
+      final notes = await notesRepository.listNotes();
+      for (final note in notes) {
+        if (note.content.contains(demoTag)) {
+          await notesRepository.deleteNote(note.id);
+          notesDeleted += 1;
+        }
+      }
+    }
+
     return DemoSeedSummary(
       eventsAffected: eventsDeleted,
       remindersAffected: remindersDeleted,
       memoriesAffected: memoriesDeleted,
+      notesAffected: notesDeleted,
     );
   }
 }

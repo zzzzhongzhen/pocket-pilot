@@ -8,6 +8,7 @@ import '../models/local_model_info.dart';
 import '../models/reminder_item.dart';
 import '../providers/calendar_provider.dart';
 import '../providers/memory_provider.dart';
+import '../providers/notes_provider.dart';
 import '../providers/reminder_provider.dart';
 import '../providers/settings_provider.dart';
 import '../providers/speech_provider.dart';
@@ -600,14 +601,16 @@ class _DemoScenarioCardState extends ConsumerState<_DemoScenarioCard> {
         calendarRepository: ref.read(calendarRepositoryProvider),
         reminderRepository: ref.read(reminderRepositoryProvider),
         memoryRepository: ref.read(memoryRepositoryProvider),
+        notesRepository: ref.read(notesRepositoryProvider),
       );
       await ref.read(calendarProvider.notifier).refresh();
       await ref.read(reminderProvider.notifier).refresh();
       await ref.read(memoryProvider.notifier).loadMemories();
+      await ref.read(notesProvider.notifier).loadNotes();
       if (!mounted) return;
       setState(() {
         _statusText =
-            '已加载演示剧本：${summary.eventsAffected} 条日程 · ${summary.remindersAffected} 条待办 · ${summary.memoriesAffected} 条偏好（均带 [Demo] 标记）';
+            '已加载演示剧本：${summary.eventsAffected} 条日程 · ${summary.remindersAffected} 条待办 · ${summary.memoriesAffected} 条偏好 · ${summary.notesAffected} 条私密备忘';
       });
     } catch (e) {
       if (!mounted) return;
@@ -628,14 +631,16 @@ class _DemoScenarioCardState extends ConsumerState<_DemoScenarioCard> {
         calendarRepository: ref.read(calendarRepositoryProvider),
         reminderRepository: ref.read(reminderRepositoryProvider),
         memoryRepository: ref.read(memoryRepositoryProvider),
+        notesRepository: ref.read(notesRepositoryProvider),
       );
       await ref.read(calendarProvider.notifier).refresh();
       await ref.read(reminderProvider.notifier).refresh();
       await ref.read(memoryProvider.notifier).loadMemories();
+      await ref.read(notesProvider.notifier).loadNotes();
       if (!mounted) return;
       setState(() {
         _statusText =
-            '已清理演示数据：${summary.eventsAffected} 条日程 · ${summary.remindersAffected} 条待办 · ${summary.memoriesAffected} 条偏好';
+            '已清理演示数据：${summary.eventsAffected} 条日程 · ${summary.remindersAffected} 条待办 · ${summary.memoriesAffected} 条偏好 · ${summary.notesAffected} 条私密备忘';
       });
     } catch (e) {
       if (!mounted) return;

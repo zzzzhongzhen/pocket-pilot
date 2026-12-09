@@ -7,6 +7,7 @@ import 'package:pocket_pilot/services/calendar_repository.dart';
 import 'package:pocket_pilot/services/demo_scenario_seeder.dart';
 import 'package:pocket_pilot/services/reminder_repository.dart';
 import 'package:pocket_pilot/storage/local_memory_store.dart';
+import 'package:pocket_pilot/storage/local_notes_store.dart';
 import 'package:pocket_pilot/widgets/plan_stepper_widget.dart';
 
 class _MemCalendarRepo implements CalendarRepository {
@@ -173,8 +174,9 @@ void main() {
       final calRepo = _MemCalendarRepo();
       final remRepo = _MemReminderRepo();
       final memRepo = InMemoryMemoryStore();
+      final notesRepo = InMemoryNotesStore();
 
-      // 预置 1 条真实日程 + 1 条真实提醒
+      // 预置 1 条真实日程 + 1 条真实提醒 + 1 条真实私密备忘
       await calRepo.createEvent(
         CalendarEventDraft(
           title: '真实牙医预约',
@@ -186,40 +188,49 @@ void main() {
         const ReminderDraft(title: '真实买牛奶'),
         idempotencyKey: 'real_rem_1',
       );
+      await notesRepo.addNote(content: '真实医保卡号备注');
 
       final now = DateTime(2026, 12, 8, 9, 0);
       final s1 = await DemoScenarioSeeder.seed(
         calendarRepository: calRepo,
         reminderRepository: remRepo,
         memoryRepository: memRepo,
+        notesRepository: notesRepo,
         now: now,
       );
       expect(s1.eventsAffected, 3);
       expect(s1.remindersAffected, 2);
       expect(s1.memoriesAffected, 2);
+      expect(s1.notesAffected, 1);
       expect(calRepo.events.length, 4); // 1 真实 + 3 Demo
+      expect((await notesRepo.listNotes()).length, 2);
 
-      // 二次加载幂等，不会叠加成 6 条 Demo 日程
+      // 二次加载幂等，不会叠加成 6 条 Demo 日程或 2 条 Demo 备忘
       await DemoScenarioSeeder.seed(
         calendarRepository: calRepo,
         reminderRepository: remRepo,
         memoryRepository: memRepo,
+        notesRepository: notesRepo,
         now: now,
       );
       expect(calRepo.events.length, 4);
+      expect((await notesRepo.listNotes()).length, 2);
 
       // 一键清理仅删除 Demo 数据，真实数据完好无损
       final cleared = await DemoScenarioSeeder.clear(
         calendarRepository: calRepo,
         reminderRepository: remRepo,
         memoryRepository: memRepo,
+        notesRepository: notesRepo,
         now: now,
       );
       expect(cleared.eventsAffected, 3);
       expect(cleared.remindersAffected, 2);
       expect(cleared.memoriesAffected, 2);
+      expect(cleared.notesAffected, 1);
       expect(calRepo.events.map((e) => e.title), ['真实牙医预约']);
       expect(remRepo.items.map((r) => r.title), ['真实买牛奶']);
+      expect((await notesRepo.listNotes()).map((n) => n.content), ['真实医保卡号备注']);
     });
   });
 }
