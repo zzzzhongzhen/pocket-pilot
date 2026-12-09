@@ -19,9 +19,9 @@ from app.api.run_store import RunSession, run_event_store
 from app.schemas.chat import (
     CalendarSearchToolResult,
     ChatRequest,
-    DayScheduleSnapshotResult,
     FreeSlotsToolResult,
     ResumeRunRequest,
+    SanitizedFinancialContextResult,
     SseEvent,
     SseEventType,
 )
@@ -421,16 +421,16 @@ async def resume_run_action(
                 status_code=422,
                 detail=f"calendar search payload invalid: {exc.errors()}",
             ) from exc
-    elif tool_name == "get_schedule_and_tasks_snapshot" and resume_request.status == "ok":
+    elif tool_name == "get_sanitized_financial_and_shots_context" and resume_request.status == "ok":
         try:
-            validated_snapshot = DayScheduleSnapshotResult.model_validate(
+            validated_ctx = SanitizedFinancialContextResult.model_validate(
                 resume_request.result
             )
-            sanitized_result = validated_snapshot.model_dump()
+            sanitized_result = validated_ctx.model_dump()
         except ValidationError as exc:
             raise HTTPException(
                 status_code=422,
-                detail=f"schedule snapshot payload invalid: {exc.errors()}",
+                detail=f"financial context payload invalid: {exc.errors()}",
             ) from exc
 
     start_cursor = await session.resume_from_action(resume_request.idempotency_key)

@@ -7,10 +7,10 @@ import 'package:material_ui/material_ui.dart';
 import '../models/chat_event.dart';
 import '../models/chat_message.dart';
 import '../models/local_model_info.dart';
-import '../providers/calendar_provider.dart';
 import '../providers/chat_provider.dart';
-import '../providers/reminder_provider.dart';
+import '../providers/ledger_provider.dart';
 import '../providers/settings_provider.dart';
+import '../providers/shots_provider.dart';
 import '../providers/speech_provider.dart';
 import '../services/clipboard_intent_detector.dart';
 import '../services/deep_link_service.dart';
@@ -18,18 +18,18 @@ import '../services/demo_scenario_seeder.dart';
 import '../services/message_display_sanitizer.dart';
 import '../services/morning_brief_analyzer.dart';
 import '../services/ocr_schedule_parser.dart';
+import '../widgets/budget_action_plan_card.dart';
 import '../widgets/markdown_message_text.dart';
 import '../widgets/multi_action_bundle_card.dart';
-import '../widgets/pilot_avatar_widget.dart';
 import '../widgets/plan_stepper_widget.dart';
-import '../widgets/reschedule_diff_card.dart';
 import '../widgets/routing_inspector_sheet.dart';
-import '../widgets/today_overview_panel.dart';
 import 'notes_page.dart';
 import 'settings_page.dart';
 
 class HomeChatPage extends ConsumerStatefulWidget {
-  const HomeChatPage({super.key});
+  const HomeChatPage({super.key, this.onSwitchTab});
+
+  final ValueChanged<int>? onSwitchTab;
 
   @override
   ConsumerState<HomeChatPage> createState() => _HomeChatPageState();
@@ -47,17 +47,11 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage>
   StreamSubscription<DeepLinkAction>? _deepLinkSub;
   ClipboardIntentSuggestion? _clipboardSuggestion;
 
-  /// `null` 表示智能自适应（空对话自动展开总览，开聊后自动折叠为单行精简状态条）；
-  /// 用户手动点击折叠/展开按钮后尊重用户选择。
-  bool? _overviewExpandedOverride;
-  DailyWeatherSnapshot? _overviewWeather;
-
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      _loadOverviewWeather();
       _initDeepLinks();
     });
   }
@@ -102,8 +96,8 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       unawaited(_scanClipboardLocally());
-      unawaited(ref.read(calendarProvider.notifier).refresh());
-      unawaited(ref.read(reminderProvider.notifier).refresh());
+      unawaited(ref.read(ledgerProvider.notifier).load());
+      unawaited(ref.read(shotsProvider.notifier).load());
     }
   }
 
@@ -120,22 +114,6 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage>
       }
     } catch (_) {
       // 剪贴板不可读取或无文本时静默忽略
-    }
-  }
-
-  Future<void> _loadOverviewWeather() async {
-    if (!mounted) return;
-    final mode = ref.read(settingsProvider).inferenceMode;
-    if (mode == InferenceMode.localOnly) return;
-    try {
-      final res = await ref
-          .read(briefWeatherClientProvider)
-          .fetchDailyWeatherResult();
-      if (mounted && res.snapshot != null) {
-        setState(() => _overviewWeather = res.snapshot);
-      }
-    } catch (_) {
-      // 首页天气静默降级，不阻断首屏渲染
     }
   }
 
@@ -290,28 +268,8 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage>
   Widget build(BuildContext context) {
     final chatState = ref.watch(chatProvider);
     final speechState = ref.watch(speechProvider);
-    final calendarState = ref.watch(calendarProvider);
-    final reminderState = ref.watch(reminderProvider);
     final mode = ref.watch(settingsProvider.select((s) => s.inferenceMode));
     final theme = Theme.of(context);
-
-    final now = DateTime.now();
-    final todayEvents = calendarState.events
-        .where(
-          (e) =>
-              e.start.year == now.year &&
-              e.start.month == now.month &&
-              e.start.day == now.day,
-        )
-        .toList(growable: false);
-    final todayConflicts = CalendarConflictDetector.detect(todayEvents).conflicts;
-    final avatarMood = speechState.isListening
-        ? PilotAvatarMood.listening
-        : chatState.isBusy
-        ? PilotAvatarMood.thinking
-        : (todayConflicts.isNotEmpty || reminderState.overdueCount > 0)
-        ? PilotAvatarMood.alert
-        : PilotAvatarMood.idle;
 
     ref.listen<int>(
       chatProvider.select((s) => s.messages.isEmpty ? 0 : s.messages.last.text.length),
@@ -471,48 +429,24 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage>
                   ),
                 ),
               ),
-            TodayOverviewPanel(
-              mode: mode,
-              mood: avatarMood,
-              speechLevel: speechState.level,
-              todayEvents: todayEvents,
-              conflicts: todayConflicts,
-              pendingReminderCount: reminderState.pendingCount,
-              overdueReminderCount: reminderState.overdueCount,
-              weather: mode == InferenceMode.localOnly ? null : _overviewWeather,
-              collapsed: !(_overviewExpandedOverride ?? chatState.messages.isEmpty),
-              onToggleCollapse: () {
-                final currentlyExpanded =
-                    _overviewExpandedOverride ?? chatState.messages.isEmpty;
-                setState(() => _overviewExpandedOverride = !currentlyExpanded);
-              },
-              onTapBrief: () {
-                if (!chatState.isBusy) {
-                  ref.read(chatProvider.notifier).generateMorningBrief();
-                }
-              },
-              onTapSchedule: () => openNotes(0),
-              onTapReminders: () => openNotes(3),
-              onResolveConflicts: chatState.isBusy
-                  ? null
-                  : () => ref
-                        .read(chatProvider.notifier)
-                        .sendMessage(
-                          DemoScenarioSeeder.highlightReschedulePrompt,
-                        ),
+            _AssistantCockpitHeader(
+              remainingBudget: ref.watch(ledgerProvider).remainingBudget,
+              todayExpense: ref.watch(ledgerProvider).todayExpense,
+              shotsCount: ref.watch(shotsProvider).shots.length,
+              onTapShots: () => widget.onSwitchTab?.call(1),
+              onTapLedger: () => widget.onSwitchTab?.call(2),
             ),
             Expanded(
               child: chatState.messages.isEmpty
                   ? _WelcomeEmptyView(
                       mode: mode,
                       isBusy: chatState.isBusy,
-                      onMorningBrief: () => ref
-                          .read(chatProvider.notifier)
-                          .generateMorningBrief(),
-                      onSmartReschedule: () => ref
+                      onOpenShots: () => widget.onSwitchTab?.call(1),
+                      onOpenLedger: () => widget.onSwitchTab?.call(2),
+                      onBudgetPlan: () => ref
                           .read(chatProvider.notifier)
                           .sendMessage(
-                            DemoScenarioSeeder.highlightReschedulePrompt,
+                            DemoScenarioSeeder.highlightBudgetPrompt,
                           ),
                       onPrivacyQuery: () => ref
                           .read(chatProvider.notifier)
@@ -525,9 +459,6 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage>
                             requireOnDeviceOnly:
                                 mode == InferenceMode.localOnly,
                           ),
-                      onScreenshotOcr: () => ref
-                          .read(chatProvider.notifier)
-                          .importScreenshotForOcr(),
                       onQuickMemo: () {
                         const prefix = '帮我记一下：';
                         _textController.value = const TextEditingValue(
@@ -966,11 +897,14 @@ class _MessageBubble extends StatelessWidget {
               ),
             if (!isUser && message.pendingApproval != null)
               if (message.pendingApproval!.event.kind ==
-                  ActionRequiredKind.batchRescheduleApproval)
-                RescheduleDiffCard(
-                  approval: message.pendingApproval!,
+                  ActionRequiredKind.budgetActionApproval)
+                BudgetActionPlanCard(
+                  args: message.pendingApproval!.event.args,
+                  isResolved: message.pendingApproval!.decision !=
+                      ApprovalDecisionStatus.pending,
+                  resolutionText: message.pendingApproval!.executionSummary,
                   onApprove: onBatchRescheduleApprove,
-                  onCancel: () => onApprovalDecision(false),
+                  onReject: () => onApprovalDecision(false),
                 )
               else
                 _ApprovalActionCard(
@@ -1991,25 +1925,139 @@ class _ModeSwitcherPill extends StatelessWidget {
 }
 
 /// M5d · 主对话页空状态欢迎面板 + 2x2 快捷场景卡片。
+class _AssistantCockpitHeader extends StatelessWidget {
+  const _AssistantCockpitHeader({
+    required this.remainingBudget,
+    required this.todayExpense,
+    required this.shotsCount,
+    required this.onTapShots,
+    required this.onTapLedger,
+  });
+
+  final double remainingBudget;
+  final double todayExpense;
+  final int shotsCount;
+  final VoidCallback onTapShots;
+  final VoidCallback onTapLedger;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final over = remainingBudget < 0;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 6),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        decoration: BoxDecoration(
+          color: scheme.surfaceContainerLow,
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: scheme.outlineVariant),
+        ),
+        child: Row(
+          children: [
+            Expanded(
+              child: InkWell(
+                onTap: onTapLedger,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '本月剩余预算',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                    Text(
+                      '¥${remainingBudget.toStringAsFixed(0)}',
+                      style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w700,
+                        color: over ? const Color(0xFFD93025) : scheme.primary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            Container(width: 1, height: 24, color: scheme.outlineVariant),
+            const SizedBox(width: 12),
+            Expanded(
+              child: InkWell(
+                onTap: onTapLedger,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '今日已花',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                    Text(
+                      '¥${todayExpense.toStringAsFixed(0)}',
+                      style: const TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            Container(width: 1, height: 24, color: scheme.outlineVariant),
+            const SizedBox(width: 12),
+            Expanded(
+              child: InkWell(
+                onTap: onTapShots,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '本地截忆',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                    Text(
+                      '$shotsCount 张',
+                      style: const TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _WelcomeEmptyView extends StatelessWidget {
   const _WelcomeEmptyView({
     required this.mode,
     required this.isBusy,
-    required this.onMorningBrief,
-    required this.onSmartReschedule,
+    required this.onOpenShots,
+    required this.onOpenLedger,
+    required this.onBudgetPlan,
     required this.onPrivacyQuery,
     required this.onVoiceNote,
-    required this.onScreenshotOcr,
     required this.onQuickMemo,
   });
 
   final InferenceMode mode;
   final bool isBusy;
-  final VoidCallback onMorningBrief;
-  final VoidCallback onSmartReschedule;
+  final VoidCallback onOpenShots;
+  final VoidCallback onOpenLedger;
+  final VoidCallback onBudgetPlan;
   final VoidCallback onPrivacyQuery;
   final VoidCallback onVoiceNote;
-  final VoidCallback onScreenshotOcr;
   final VoidCallback onQuickMemo;
 
   @override
@@ -2030,7 +2078,7 @@ class _WelcomeEmptyView extends StatelessWidget {
               Padding(
                 padding: const EdgeInsets.only(left: 2, bottom: 8),
                 child: Text(
-                  '端云协同 · 30 秒对比体验',
+                  '端云协同 · 隐私与预算对比体验',
                   style: theme.textTheme.labelMedium?.copyWith(
                     color: colors.onSurfaceVariant,
                     fontWeight: FontWeight.w600,
@@ -2043,16 +2091,10 @@ class _WelcomeEmptyView extends StatelessWidget {
                   children: [
                     Expanded(
                       child: Material(
-                        color: theme.brightness == Brightness.dark
-                            ? const Color(0xFF0F766E).withValues(alpha: 0.2)
-                            : const Color(0xFFECFDF5),
+                        color: colors.surface,
                         shape: RoundedRectangleBorder(
                           borderRadius: BorderRadius.circular(14),
-                          side: BorderSide(
-                            color: const Color(
-                              0xFF0F766E,
-                            ).withValues(alpha: 0.35),
-                          ),
+                          side: BorderSide(color: colors.outlineVariant),
                         ),
                         child: InkWell(
                           borderRadius: BorderRadius.circular(14),
@@ -2065,9 +2107,9 @@ class _WelcomeEmptyView extends StatelessWidget {
                                 Row(
                                   children: [
                                     const Icon(
-                                      Icons.verified_user_rounded,
+                                      Icons.verified_user_outlined,
                                       size: 16,
-                                      color: Color(0xFF0F766E),
+                                      color: Color(0xFF137333),
                                     ),
                                     const SizedBox(width: 5),
                                     Expanded(
@@ -2078,7 +2120,7 @@ class _WelcomeEmptyView extends StatelessWidget {
                                         style: theme.textTheme.titleSmall
                                             ?.copyWith(
                                               fontWeight: FontWeight.w700,
-                                              color: const Color(0xFF0F766E),
+                                              color: const Color(0xFF137333),
                                             ),
                                       ),
                                     ),
@@ -2086,7 +2128,7 @@ class _WelcomeEmptyView extends StatelessWidget {
                                 ),
                                 const SizedBox(height: 4),
                                 Text(
-                                  '查门禁/WiFi · 0 字节上传',
+                                  '查备用金/门禁 · 0 上传',
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: theme.textTheme.labelSmall?.copyWith(
@@ -2102,16 +2144,14 @@ class _WelcomeEmptyView extends StatelessWidget {
                     const SizedBox(width: 10),
                     Expanded(
                       child: Material(
-                        color: colors.primaryContainer.withValues(alpha: 0.55),
+                        color: colors.surface,
                         shape: RoundedRectangleBorder(
                           borderRadius: BorderRadius.circular(14),
-                          side: BorderSide(
-                            color: colors.primary.withValues(alpha: 0.35),
-                          ),
+                          side: BorderSide(color: colors.outlineVariant),
                         ),
                         child: InkWell(
                           borderRadius: BorderRadius.circular(14),
-                          onTap: isBusy ? null : onSmartReschedule,
+                          onTap: isBusy ? null : onBudgetPlan,
                           child: Padding(
                             padding: const EdgeInsets.all(12),
                             child: Column(
@@ -2120,14 +2160,14 @@ class _WelcomeEmptyView extends StatelessWidget {
                                 Row(
                                   children: [
                                     Icon(
-                                      Icons.auto_fix_high_rounded,
+                                      Icons.route_outlined,
                                       size: 16,
                                       color: colors.primary,
                                     ),
                                     const SizedBox(width: 5),
                                     Expanded(
                                       child: Text(
-                                        '端云智能重排',
+                                        '端云预算出行',
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,
                                         style: theme.textTheme.titleSmall
@@ -2141,7 +2181,7 @@ class _WelcomeEmptyView extends StatelessWidget {
                                 ),
                                 const SizedBox(height: 4),
                                 Text(
-                                  '0 冲突验算 · 刷新时间轴',
+                                  '结合截忆攻略 · 不超支校验',
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: theme.textTheme.labelSmall?.copyWith(
@@ -2160,7 +2200,7 @@ class _WelcomeEmptyView extends StatelessWidget {
               Padding(
                 padding: const EdgeInsets.only(left: 2, bottom: 10),
                 child: Text(
-                  '快捷行动',
+                  '快捷入口',
                   style: theme.textTheme.labelMedium?.copyWith(
                     color: colors.onSurfaceVariant,
                     fontWeight: FontWeight.w600,
@@ -2171,19 +2211,19 @@ class _WelcomeEmptyView extends StatelessWidget {
                 children: [
                   Expanded(
                     child: _QuickActionCard(
-                      icon: Icons.wb_sunny_outlined,
-                      title: '今日晨间简报',
-                      subtitle: '排雷日程冲突与带伞提醒',
-                      onTap: isBusy ? null : onMorningBrief,
+                      icon: Icons.collections_bookmark_outlined,
+                      title: '同步截屏相册',
+                      subtitle: '离线 OCR 建库 · 语义秒搜',
+                      onTap: onOpenShots,
                     ),
                   ),
                   const SizedBox(width: 10),
                   Expanded(
                     child: _QuickActionCard(
-                      icon: Icons.mic_none_rounded,
-                      title: '语音记日程',
-                      subtitle: '随口说出安排实时转文字',
-                      onTap: isBusy ? null : onVoiceNote,
+                      icon: Icons.receipt_long_outlined,
+                      title: '拍小票记账',
+                      subtitle: '自动填时间地点金额',
+                      onTap: onOpenLedger,
                     ),
                   ),
                 ],
@@ -2193,18 +2233,18 @@ class _WelcomeEmptyView extends StatelessWidget {
                 children: [
                   Expanded(
                     child: _QuickActionCard(
-                      icon: Icons.image_outlined,
-                      title: '截图析日程',
-                      subtitle: '离线识别并查重落系统日历',
-                      onTap: isBusy ? null : onScreenshotOcr,
+                      icon: Icons.mic_none_rounded,
+                      title: '语音记一笔',
+                      subtitle: '随口说出消费或待办',
+                      onTap: isBusy ? null : onVoiceNote,
                     ),
                   ),
                   const SizedBox(width: 10),
                   Expanded(
                     child: _QuickActionCard(
                       icon: Icons.lock_outline_rounded,
-                      title: '记一条备忘',
-                      subtitle: '证件密码提示仅存本地库',
+                      title: '记一条私密备忘',
+                      subtitle: '证件密码仅存本地 SQLite',
                       onTap: isBusy ? null : onQuickMemo,
                     ),
                   ),

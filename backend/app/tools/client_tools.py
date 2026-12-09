@@ -93,47 +93,48 @@ def create_reminder(
 
 
 @tool
-def get_schedule_and_tasks_snapshot(
-    start_date: str,
-    end_date: str,
-    include_overdue_reminders: bool = True,
+def get_sanitized_financial_and_shots_context(
+    topic: str = "消费与出行规划",
+    category_hint: str = "",
 ) -> str:
-    """一次性从手机本地采集目标日期区间的已有日历日程与逾期/今日提醒事项快照，供多步重排与冲突求解使用。
+    """一次性从手机本地采集脱敏后的资金预算区间、消费分类占比与相关「截忆」摘要（真实存款、卡号与流水明细 100% 留本地）。
 
     Args:
-        start_date: 开始日期，格式 YYYY-MM-DD
-        end_date: 结束日期，格式 YYYY-MM-DD
-        include_overdue_reminders: 是否包含未完成/逾期的系统提醒事项，默认 True
+        topic: 当前规划主题，如「周末出行」「本月省钱」「大额消费评估」
+        category_hint: 可选截图分类提示，如 guide / voucher / receipt
     """
-    return f"CLIENT_TOOL_DEFERRED:snapshot:{start_date}..{end_date}"
+    return f"CLIENT_TOOL_DEFERRED:financial_shots:{topic}:{category_hint}"
 
 
 @tool
-def propose_reschedule_plan(
-    summary: str,
-    operations: list[dict[str, Any]],
+def propose_budget_action_plan(
+    title: str,
+    total_cost: float,
+    items: list[dict[str, Any]],
+    actions: list[dict[str, Any]] | None = None,
+    alternative_tip: str = "",
 ) -> str:
-    """提交一套完整的批量日程重排/多步行动方案，经服务端确定性约束校验器验算 0 冲突后，弹出手机端 Before/After 批量审批卡。
+    """提交一套经过预算红线校验的消费/出行/存钱建议方案，经服务端确定性财务校验器验算加总与不超支后，弹出手机端审批落地卡。
 
     Args:
-        summary: 一句话概括本次重排方案的核心思路
-        operations: 变更操作列表，每项为字典，支持 op_type:
-            - move_event: {op_id, op_type, event_id, title, before_start_iso, before_end_iso, after_start_iso, after_end_iso, reason}
-            - create_event: {op_id, op_type, title, after_start_iso, after_end_iso, location, notes, reason}
-            - reschedule_reminder: {op_id, op_type, reminder_id, title, before_start_iso, after_start_iso, reason}
+        title: 方案标题（如「周末杭州低预算轻出行方案」）
+        total_cost: 方案声明总花费（人民币元）
+        items: 分项费用列表，每项为 {name, category, cost}
+        actions: 可选落地动作列表，每项支持 {action_id, kind: create_reminder|create_calendar_event|reserve_budget, title, amount, due_iso, notes}
+        alternative_tip: 可选平替/省钱建议说明
     """
-    return f"CLIENT_BATCH_APPROVAL_DEFERRED:{len(operations)}"
+    return f"CLIENT_BATCH_APPROVAL_DEFERRED:{len(items)}"
 
 
 CLIENT_TOOLS = [
     get_calendar_free_slots,
     search_calendar_events,
-    get_schedule_and_tasks_snapshot,
+    get_sanitized_financial_and_shots_context,
     create_calendar_event,
     update_calendar_event,
     delete_calendar_event,
     create_reminder,
-    propose_reschedule_plan,
+    propose_budget_action_plan,
 ]
 CLIENT_TOOL_NAMES = {t.name for t in CLIENT_TOOLS}
 APPROVAL_REQUIRED_TOOL_NAMES = {
@@ -141,10 +142,10 @@ APPROVAL_REQUIRED_TOOL_NAMES = {
     "update_calendar_event",
     "delete_calendar_event",
     "create_reminder",
-    "propose_reschedule_plan",
+    "propose_budget_action_plan",
 }
 HIGH_RISK_TOOL_NAMES = {
     "update_calendar_event",
     "delete_calendar_event",
-    "propose_reschedule_plan",
+    "propose_budget_action_plan",
 }

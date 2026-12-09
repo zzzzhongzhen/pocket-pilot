@@ -12,11 +12,14 @@ import 'package:pocket_pilot/services/calendar_repository.dart';
 import 'package:pocket_pilot/services/message_display_sanitizer.dart';
 import 'package:pocket_pilot/services/morning_brief_analyzer.dart';
 import 'package:pocket_pilot/services/speech_repository.dart';
+import 'package:pocket_pilot/storage/local_ledger_store.dart';
 import 'package:pocket_pilot/storage/local_memory_store.dart';
 import 'package:pocket_pilot/storage/local_notes_store.dart';
+import 'package:pocket_pilot/storage/local_shots_store.dart';
 import 'package:pocket_pilot/theme/app_theme.dart';
 import 'package:pocket_pilot/widgets/pilot_avatar_widget.dart';
-import 'package:pocket_pilot/widgets/today_overview_panel.dart';
+import 'package:pocket_pilot/providers/ledger_provider.dart';
+import 'package:pocket_pilot/providers/shots_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:pocket_pilot/providers/chat_provider.dart';
@@ -195,6 +198,8 @@ void main() {
             briefWeatherClientProvider.overrideWithValue(_StubWeatherClient()),
             notesRepositoryProvider.overrideWithValue(InMemoryNotesStore()),
             memoryRepositoryProvider.overrideWithValue(InMemoryMemoryStore()),
+            localLedgerRepositoryProvider.overrideWithValue(InMemoryLedgerStore()),
+            localShotsRepositoryProvider.overrideWithValue(InMemoryShotsStore()),
           ],
           child: MaterialApp(
             theme: AppTheme.light(),
@@ -205,10 +210,9 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
 
-      expect(find.byType(PilotAvatarWidget), findsOneWidget);
-      expect(find.byType(TodayOverviewPanel), findsOneWidget);
-      expect(find.textContaining('撞车'), findsWidgets);
-      expect(find.textContaining('带伞'), findsWidgets);
+      expect(find.text('本月剩余预算'), findsOneWidget);
+      expect(find.text('今日已花'), findsOneWidget);
+      expect(find.text('本地截忆'), findsOneWidget);
     });
   });
 }

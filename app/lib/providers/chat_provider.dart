@@ -26,10 +26,12 @@ import '../services/offline_hybrid_rag.dart';
 import '../services/sse_chat_client.dart';
 import '../storage/local_memory_store.dart';
 import 'calendar_provider.dart';
+import 'ledger_provider.dart';
 import 'memory_provider.dart';
 import 'notes_provider.dart';
 import 'reminder_provider.dart';
 import 'settings_provider.dart';
+import 'shots_provider.dart';
 
 final briefWeatherClientProvider = Provider<BriefWeatherClient>(
   (ref) => HttpBriefWeatherClient(),
@@ -57,6 +59,8 @@ final clientActionCoordinatorProvider = Provider<ClientActionCoordinator>(
   (ref) => ClientActionCoordinator(
     calendarRepository: ref.watch(calendarRepositoryProvider),
     reminderRepository: ref.watch(reminderRepositoryProvider),
+    ledgerRepository: ref.watch(localLedgerRepositoryProvider),
+    shotsRepository: ref.watch(localShotsRepositoryProvider),
     idempotencyStore: ref.watch(clientActionIdempotencyStoreProvider),
   ),
 );
@@ -670,14 +674,12 @@ class ChatNotifier extends Notifier<ChatState> {
     );
 
     String? execSummary;
-    if (approval.event.kind == ActionRequiredKind.batchRescheduleApproval) {
+    if (approval.event.kind == ActionRequiredKind.budgetActionApproval) {
       if (!approved || outcome.status == 'cancelled') {
-        execSummary = '已取消本次重排，原日程保持不变';
+        execSummary = '已取消本次方案落地';
       } else if (outcome.status == 'ok') {
-        final cnt = (outcome.result['succeeded_count'] as num?)?.toInt() ?? 0;
-        execSummary = '已批准并成功落地 $cnt 项日程/提醒变更';
-      } else if (outcome.result['rolled_back'] == true) {
-        execSummary = '中途写入异常，已自动回滚原日程保持一致';
+        final cnt = (outcome.result['executed_count'] as num?)?.toInt() ?? 0;
+        execSummary = '已批准并成功落地 $cnt 项预算/提醒动作';
       } else {
         execSummary = '执行未完成：${outcome.result['message'] ?? outcome.status}';
       }
@@ -698,6 +700,7 @@ class ChatNotifier extends Notifier<ChatState> {
     if (approved && outcome.status == 'ok') {
       unawaited(ref.read(calendarProvider.notifier).refresh());
       unawaited(ref.read(reminderProvider.notifier).refresh());
+      unawaited(ref.read(ledgerProvider.notifier).load());
     }
 
     await _resumeCloudStream(

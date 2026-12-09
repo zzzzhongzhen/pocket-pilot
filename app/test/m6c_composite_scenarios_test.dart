@@ -6,10 +6,14 @@ import 'package:pocket_pilot/models/reminder_item.dart';
 import 'package:pocket_pilot/pages/home_chat_page.dart';
 import 'package:pocket_pilot/providers/calendar_provider.dart';
 import 'package:pocket_pilot/providers/chat_provider.dart';
+import 'package:pocket_pilot/providers/ledger_provider.dart';
 import 'package:pocket_pilot/providers/memory_provider.dart';
 import 'package:pocket_pilot/providers/notes_provider.dart';
 import 'package:pocket_pilot/providers/reminder_provider.dart';
+import 'package:pocket_pilot/providers/shots_provider.dart';
 import 'package:pocket_pilot/providers/speech_provider.dart';
+import 'package:pocket_pilot/storage/local_ledger_store.dart';
+import 'package:pocket_pilot/storage/local_shots_store.dart';
 import 'package:pocket_pilot/services/brief_weather_client.dart';
 import 'package:pocket_pilot/services/calendar_repository.dart';
 import 'package:pocket_pilot/services/chat_engine.dart';
@@ -225,6 +229,8 @@ void main() {
             notesRepositoryProvider.overrideWithValue(InMemoryNotesStore()),
             speechRepositoryProvider.overrideWithValue(_IdleSpeechRepo()),
             briefWeatherClientProvider.overrideWithValue(_StubWeather()),
+            localLedgerRepositoryProvider.overrideWithValue(InMemoryLedgerStore()),
+            localShotsRepositoryProvider.overrideWithValue(InMemoryShotsStore()),
           ],
           child: MaterialApp(
             theme: AppTheme.light(),
@@ -234,7 +240,13 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      await tester.tap(find.byTooltip('今日简报'));
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(HomeChatPage)),
+      );
+      await tester.runAsync(() async {
+        await container.read(reminderProvider.notifier).refresh();
+        await container.read(chatProvider.notifier).generateMorningBrief();
+      });
       await tester.pumpAndSettle();
 
       expect(find.textContaining('预约口腔洗牙'), findsOneWidget);

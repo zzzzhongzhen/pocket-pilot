@@ -1,7 +1,7 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
-import 'pages/home_chat_page.dart';
+import 'pages/main_shell_page.dart';
 import 'theme/app_theme.dart';
 
 void main() {
@@ -18,7 +18,7 @@ class PocketPilotApp extends StatelessWidget {
       debugShowCheckedModeBanner: false,
       theme: AppTheme.light(),
       darkTheme: AppTheme.dark(),
-      themeMode: ThemeMode.system,
+      themeMode: ThemeMode.light,
       // 全局点击非输入区域自动收起 iOS/Android 软键盘，不拦截按钮事件
       builder: (context, child) {
         return GestureDetector(
@@ -27,7 +27,7 @@ class PocketPilotApp extends StatelessWidget {
           child: child ?? const SizedBox.shrink(),
         );
       },
-      home: const HomeChatPage(),
+      home: const MainShellPage(),
     );
   }
 }

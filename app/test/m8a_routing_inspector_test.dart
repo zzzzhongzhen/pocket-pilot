@@ -95,11 +95,11 @@ void main() {
       expect(audit1.privacyLocked, isTrue);
       expect(audit1.uploadedMemorySnippets, isEmpty);
 
-      // 2. 重排问题：必须自动走云端，且物理拦截 1 条私密备忘 + 1 条私密记忆
+      // 2. 预算与出行规划问题：必须自动走云端，且物理拦截 1 条私密备忘 + 1 条私密记忆
       final h2 = engine.sendMessage(
         userId: 'u',
         threadId: 't2',
-        message: '今天下午 3 点临时加会，帮我把冲突日程和逾期待办重排好，注意避开健身',
+        message: '结合我现在的预算和截的杭州攻略，帮我规划一个省钱的周末出行方案，注意避开周二健身',
       );
       await h2.stream.drain<void>();
       final audit2 = await h2.routingAuditFuture!;

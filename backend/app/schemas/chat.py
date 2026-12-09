@@ -125,8 +125,29 @@ class RescheduleOperation(BaseModel):
     reason: str = ""
 
 
+class SanitizedShotSummaryItem(BaseModel):
+    """M9c 端侧脱敏后的单条截忆摘要（严禁包含真实卡号、手机号、住址等 PII）。"""
+
+    title: str = Field(..., min_length=1)
+    category: str = "guide"
+    estimated_cost: float = Field(default=0.0, ge=0.0)
+    tags: list[str] = Field(default_factory=list)
+
+
+class SanitizedFinancialContextResult(BaseModel):
+    """M9c 端侧脱敏资金画像与截忆摘要（真实存款与明细流水 100% 留本地）。"""
+
+    budget_tier: str = "healthy"
+    remaining_budget_cny: float = Field(..., ge=0.0)
+    monthly_budget_cny: float = Field(default=6000.0, ge=0.0)
+    emergency_floor_cny: float = Field(default=0.0, ge=0.0)
+    savings_goal_cny: float = Field(default=0.0, ge=0.0)
+    top_expense_ratios: dict[str, float] = Field(default_factory=dict)
+    sanitized_shots: list[SanitizedShotSummaryItem] = Field(default_factory=list)
+
+
 class VerifyReport(BaseModel):
-    """M7 确定性日程约束校验器输出报告。"""
+    """确定性规则校验器输出报告。"""
 
     passed: bool
     conflict_count: int = Field(default=0, ge=0)

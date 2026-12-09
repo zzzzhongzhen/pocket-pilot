@@ -122,7 +122,7 @@ sealed class SseEvent {
     final rawKind = payload['kind']?.toString() ?? 'client_tool_request';
     final kind = switch (rawKind) {
       'approval' => ActionRequiredKind.approval,
-      'batch_reschedule_approval' => ActionRequiredKind.batchRescheduleApproval,
+      'budget_action_approval' => ActionRequiredKind.budgetActionApproval,
       _ => ActionRequiredKind.clientTool,
     };
     return ActionRequiredEvent(
@@ -281,7 +281,7 @@ enum ActionRequiredKind {
   approval,
 
   /// M7：批量重排 Before/After 时间轴审批卡，经确定性校验器验算后一键批准执行。
-  batchRescheduleApproval,
+  budgetActionApproval,
 }
 
 /// M4 增量扩展到 `sealed class SseEvent` 的第 7 类事件。

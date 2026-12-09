@@ -1,4 +1,4 @@
-"""M1/M3/M4/M7 云端 Agent 的 LangGraph 骨架（Plan → Execute → Deterministic Verify → Batch Approval Interrupt）。"""
+"""M1/M3/M4/M9 云端 Agent 的 LangGraph 骨架（Plan → Execute → Deterministic Budget Verify → Approval Interrupt）。"""
 
 import json
 import os
@@ -15,15 +15,14 @@ from langgraph.prebuilt import ToolNode
 from langgraph.types import interrupt
 from pydantic import SecretStr
 
-from app.agent.schedule_verifier import (
-    format_verification_feedback,
-    normalize_operations,
-    verify_reschedule_plan,
+from app.agent.budget_verifier import (
+    format_budget_verification_feedback,
+    verify_budget_action_plan,
 )
 from app.schemas.chat import (
     CalendarSearchToolResult,
-    DayScheduleSnapshotResult,
     FreeSlotsToolResult,
+    SanitizedFinancialContextResult,
 )
 from app.tools.basic_tools import BASIC_TOOLS
 from app.tools.client_tools import (
@@ -36,42 +35,41 @@ from app.tools.client_tools import (
 MAX_VERIFY_RETRIES = 2
 
 _PLANNING_KEYWORDS = (
-    "重排",
-    "重新排",
-    "重新安排",
-    "冲突",
-    "腾出",
-    "临时加",
-    "顺延",
-    "逾期待办",
+    "预算",
+    "消费",
+    "省钱",
+    "出行",
+    "旅游",
+    "攻略",
+    "划算",
     "规划",
-    "排一下",
-    "帮我排",
-    "调整日程",
+    "花多少",
+    "存钱",
+    "平替",
+    "买不买",
 )
 
 
 class AgentState(MessagesState, total=False):
-    """M7 扩展状态：携带规划步骤轨迹、当日快照缓存与确定性校验轮次。"""
+    """M9 扩展状态：携带规划步骤轨迹、脱敏资金画像上下文与确定性预算校验轮次。"""
 
     plan_goal: str
     plan_steps: list[dict[str, Any]]
-    schedule_snapshot: list[dict[str, Any]]
+    financial_context: dict[str, Any]
     verify_attempts: int
     last_verify_report: dict[str, Any]
 
 
-SYSTEM_PROMPT = """你是 PocketPilot，一名主动、贴心、懂用户的个人行动与日程管家。
-回答应简洁自然，直接给出结论与可执行建议，严禁暴露内部工具英文名或技术细节。
+SYSTEM_PROMPT = """你是 PocketPilot，用户的「截忆（截图第二大脑）与隐私记账预算顾问」。
+回答应简洁自然，直接给出可执行建议，严禁暴露内部工具英文名或技术细节。
 核心行动准则：
 1. 涉及当前时间、日期、天气等实时事实时，必须调用相应工具，严禁猜测。
-2. 仅需了解空闲时段以建议单个新日程时，调用 get_calendar_free_slots 获取脱敏空档。
-3. 需要修改或删除单个已有日程时，必须先调用 search_calendar_events 从手机本地查出真实 event_id 与原日程信息，再调用 update_calendar_event 或 delete_calendar_event。
-4. 遇到需要“智能重排全天/多日日程、化解临时加会冲突、同时排入逾期待办、或一次性落地多条日程与提醒变更”的复杂请求时：
-   - 第一步：先调用 get_schedule_and_tasks_snapshot 一次性拉取目标日期的已有日程与待办快照（以及必要时查当前时间/天气）；
-   - 第二步：综合已有日程、逾期待办和用户长期偏好（如固定健身/午休时段），求解无冲突重排方案；
-   - 第三步：调用 propose_reschedule_plan 提交完整变更列表，服务端确定性校验器会自动验算 0 重叠；若校验器打回指出冲突，请立刻修正时间并重新提交。
-5. 主动结合系统提供的【用户长期记忆与偏好】（如固定健身时间、忌口、居住地、亲友习惯），在建议与重排理由中明确点出如何替用户避坑或贴心安排。
+2. 当用户询问“结合资金状况给出消费、省钱、买不买或出行建议”，或需要结合截图攻略做消费规划时：
+   - 第一步：先调用 get_sanitized_financial_and_shots_context 一次性拉取手机本地脱敏后的资金预算区间、分类占比与相关截忆摘要；
+   - 第二步：设计总花费不超过剩余预算的务实方案（如预算紧张则主动给出平替建议）；
+   - 第三步：调用 propose_budget_action_plan 提交完整分项与落地动作，服务端确定性财务校验器会自动验算加总一致与预算红线；若被打回指出超支或加总错误，请立刻调整方案并重新提交。
+3. 仅需查看空闲时段或落地单条日历/提醒时，再调用相应工具。
+4. 主动结合系统提供的【用户非敏感长期偏好参考】贴心避坑。
 """
 
 
@@ -147,13 +145,12 @@ def _format_client_tool_summary(tool_name: str, args: dict[str, Any]) -> str:
     if tool_name == "search_calendar_events":
         q = args.get("query", "")
         return f"在手机本地检索相关日程「{q or '近期日程'}」"
-    if tool_name == "get_schedule_and_tasks_snapshot":
-        start_d = args.get("start_date", "")
-        end_d = args.get("end_date", "")
-        return f"在手机本地采集 {start_d} 至 {end_d} 的日程与待办快照"
-    if tool_name == "propose_reschedule_plan":
-        summary = str(args.get("summary") or "批量智能重排方案")
-        return summary
+    if tool_name == "get_sanitized_financial_and_shots_context":
+        topic = args.get("topic", "消费与出行规划")
+        return f"在手机本地采集脱敏预算区间与「{topic}」相关截忆摘要"
+    if tool_name == "propose_budget_action_plan":
+        title = str(args.get("title") or "消费与出行预算方案")
+        return title
     if tool_name == "create_reminder":
         title = args.get("title", "新提醒")
         return f"写入系统提醒事项「{title}」"
@@ -268,10 +265,10 @@ def _build_tool_message_from_resume(
             name=tool_name,
         )
 
-    if tool_name == "get_schedule_and_tasks_snapshot":
-        validated_snap = DayScheduleSnapshotResult.model_validate(result_dict)
+    if tool_name == "get_sanitized_financial_and_shots_context":
+        validated_ctx = SanitizedFinancialContextResult.model_validate(result_dict)
         return ToolMessage(
-            content=json.dumps(validated_snap.model_dump(), ensure_ascii=False),
+            content=json.dumps(validated_ctx.model_dump(), ensure_ascii=False),
             tool_call_id=call_id,
             name=tool_name,
         )
@@ -332,13 +329,13 @@ def build_agent_graph(
 
     def route_after_chat(
         state: AgentState,
-    ) -> Literal["tools", "client_action", "verify_reschedule", "__end__"]:
+    ) -> Literal["tools", "client_action", "verify_budget", "__end__"]:
         last = state["messages"][-1] if state["messages"] else None
         tool_calls = getattr(last, "tool_calls", None) or []
         if not tool_calls:
             return END
-        if any(tc.get("name") == "propose_reschedule_plan" for tc in tool_calls):
-            return "verify_reschedule"
+        if any(tc.get("name") == "propose_budget_action_plan" for tc in tool_calls):
+            return "verify_budget"
         if any(tc.get("name") in CLIENT_TOOL_NAMES for tc in tool_calls):
             return "client_action"
         return "tools"
@@ -355,7 +352,7 @@ def build_agent_graph(
             res = await server_tool_node.ainvoke({"messages": [synthetic_ai]})
             tool_messages.extend(res.get("messages", []))
 
-        snapshot_events = list(state.get("schedule_snapshot") or [])
+        financial_context = dict(state.get("financial_context") or {})
         plan_steps = list(state.get("plan_steps") or [])
 
         for tc in client_calls:
@@ -385,45 +382,45 @@ def build_agent_graph(
                 _build_tool_message_from_resume(tool_name, call_id, resume_value)
             )
 
-            # M7a: 采集到当日日程快照后持久化到图状态，供后续确定性校验器验算
-            if tool_name == "get_schedule_and_tasks_snapshot" and isinstance(resume_value, dict):
+            # M9c: 采集到脱敏资金画像与截忆摘要后持久化到图状态，供确定性财务校验器验算
+            if tool_name == "get_sanitized_financial_and_shots_context" and isinstance(resume_value, dict):
                 if resume_value.get("status", "ok") == "ok":
                     raw_res = resume_value.get("result") or {}
                     if isinstance(raw_res, dict):
-                        validated_snap = DayScheduleSnapshotResult.model_validate(raw_res)
-                        snapshot_events = [e.model_dump() for e in validated_snap.events]
+                        validated_ctx = SanitizedFinancialContextResult.model_validate(raw_res)
+                        financial_context = validated_ctx.model_dump()
                         if plan_steps:
                             plan_steps = _update_step(
                                 plan_steps,
                                 "step_collect",
                                 status="done",
-                                detail=f"已读取 {len(validated_snap.events)} 条日程、{len(validated_snap.reminders)} 条待办",
+                                detail=f"已脱敏读取预算区间与 {len(validated_ctx.sanitized_shots)} 条截忆",
                                 latency_ms=max(elapsed_ms, 1),
                             )
                             plan_steps = _update_step(
                                 plan_steps,
                                 "step_verify",
                                 status="running",
-                                detail="正在求解无冲突重排方案并验算偏好约束",
+                                detail="正在规划方案并验算预算红线与分项加总",
                             )
 
         out: dict[str, Any] = {"messages": tool_messages}
-        if snapshot_events != (state.get("schedule_snapshot") or []):
-            out["schedule_snapshot"] = snapshot_events
+        if financial_context != (state.get("financial_context") or {}):
+            out["financial_context"] = financial_context
         if plan_steps:
             out["plan_steps"] = plan_steps
         return out
 
-    async def verify_reschedule_node(state: AgentState) -> dict[str, Any]:
-        """M7a 确定性校验与批量审批节点：先数学验算，不通过则打回反思重算（上限 2 轮），通过则挂起批量审批。"""
+    async def verify_budget_node(state: AgentState) -> dict[str, Any]:
+        """M9c 确定性财务与出行预算校验节点：先数学验算，超支/算错则打回重算（上限 2 轮），通过则挂起审批。"""
         last = state["messages"][-1]
         tool_calls = list(getattr(last, "tool_calls", None) or [])
         server_calls = [tc for tc in tool_calls if tc.get("name") not in CLIENT_TOOL_NAMES]
-        plan_calls = [tc for tc in tool_calls if tc.get("name") == "propose_reschedule_plan"]
+        plan_calls = [tc for tc in tool_calls if tc.get("name") == "propose_budget_action_plan"]
         other_client_calls = [
             tc
             for tc in tool_calls
-            if tc.get("name") in CLIENT_TOOL_NAMES and tc.get("name") != "propose_reschedule_plan"
+            if tc.get("name") in CLIENT_TOOL_NAMES and tc.get("name") != "propose_budget_action_plan"
         ]
 
         tool_messages: list[Any] = []
@@ -432,13 +429,15 @@ def build_agent_graph(
             res = await server_tool_node.ainvoke({"messages": [synthetic_ai]})
             tool_messages.extend(res.get("messages", []))
 
-        snapshot_events = list(state.get("schedule_snapshot") or [])
+        fin_ctx = dict(state.get("financial_context") or {})
+        remaining_budget = float(fin_ctx.get("remaining_budget_cny") or 6000.0)
+        emergency_floor = float(fin_ctx.get("emergency_floor_cny") or 0.0)
         attempts = int(state.get("verify_attempts") or 0)
         plan_steps = list(state.get("plan_steps") or [])
         if not plan_steps:
-            plan_steps = _build_initial_plan_steps("智能重排日程方案")
+            plan_steps = _build_initial_plan_steps("消费与出行预算规划")
             plan_steps = _update_step(
-                plan_steps, "step_collect", status="done", detail="已准备上下文"
+                plan_steps, "step_collect", status="done", detail="已准备脱敏预算上下文"
             )
 
         last_report_dict: dict[str, Any] = {}
@@ -447,36 +446,37 @@ def build_agent_graph(
             call_id = str(tc.get("id", f"call_{uuid.uuid4().hex[:8]}"))
             raw_args = tc.get("args") or {}
             args = raw_args if isinstance(raw_args, dict) else {}
-            summary = str(args.get("summary") or "智能批量重排方案")
-            raw_ops = args.get("operations") if isinstance(args.get("operations"), list) else []
-            normalized_ops = normalize_operations(raw_ops)
+            title = str(args.get("title") or "消费与出行预算方案")
+            total_cost = float(args.get("total_cost") or 0.0)
+            raw_items = args.get("items") if isinstance(args.get("items"), list) else []
+            raw_actions = args.get("actions") if isinstance(args.get("actions"), list) else []
+            alternative_tip = str(args.get("alternative_tip") or "")
 
             t0 = time.perf_counter()
-            report = verify_reschedule_plan(
-                snapshot_events=snapshot_events,
-                operations=normalized_ops,
-                memory_context=cleaned_memories,
+            report = verify_budget_action_plan(
+                declared_total_cost=total_cost,
+                items=raw_items,
+                remaining_budget_cny=remaining_budget,
+                emergency_floor_cny=emergency_floor,
             )
             verify_ms = max(int((time.perf_counter() - t0) * 1000), 1)
             last_report_dict = report.model_dump()
 
-            # 校验未通过且未达最大反思重试次数 → 直接注入反思纠错反馈，不弹窗打扰用户
             if not report.passed and attempts < MAX_VERIFY_RETRIES:
                 next_attempt = attempts + 1
-                feedback = format_verification_feedback(report, attempt=next_attempt)
+                feedback = format_budget_verification_feedback(report, attempt=next_attempt)
                 tool_messages.append(
                     ToolMessage(
                         content=feedback,
                         tool_call_id=call_id,
-                        name="propose_reschedule_plan",
+                        name="propose_budget_action_plan",
                     )
                 )
-                # 配对其他未执行的客户端工具调用，防止 OpenAI tool_call_id 缺失报错
                 for extra_tc in other_client_calls:
                     extra_id = str(extra_tc.get("id", f"call_{uuid.uuid4().hex[:8]}"))
                     tool_messages.append(
                         ToolMessage(
-                            content="等待重排方案修正后再继续执行。",
+                            content="等待预算方案调整后再继续执行。",
                             tool_call_id=extra_id,
                             name=str(extra_tc.get("name", "")),
                         )
@@ -485,7 +485,7 @@ def build_agent_graph(
                     plan_steps,
                     "step_verify",
                     status="running",
-                    detail=f"第 {next_attempt} 轮验算拦截 {len(report.issues)} 处问题，自动反思重算中",
+                    detail=f"第 {next_attempt} 轮验算拦截 {len(report.issues)} 处超支/算术问题，自动重算中",
                     latency_ms=verify_ms,
                 )
                 return {
@@ -495,9 +495,8 @@ def build_agent_graph(
                     "plan_steps": plan_steps,
                 }
 
-            # 校验通过（或达最大重试附带告警徽章）→ 挂起批量 Before/After 审批卡
             action_id = f"act_{call_id}"
-            verify_detail = " · ".join(report.badges[:2]) if report.badges else "校验完成"
+            verify_detail = " · ".join(report.badges[:2]) if report.badges else "预算校验完成"
             plan_steps = _update_step(
                 plan_steps,
                 "step_verify",
@@ -509,26 +508,30 @@ def build_agent_graph(
                 plan_steps,
                 "step_approve",
                 status="running",
-                detail=f"共 {len(normalized_ops)} 项变更待你确认",
+                detail=f"共 {len(raw_items)} 项预算明细待你确认",
             )
 
             interrupt_payload: dict[str, Any] = {
                 "action_id": action_id,
-                "kind": "batch_reschedule_approval",
+                "kind": "budget_action_approval",
                 "risk_level": "high",
-                "tool": "propose_reschedule_plan",
+                "tool": "propose_budget_action_plan",
                 "tool_call_id": call_id,
-                "summary": summary,
+                "summary": title,
                 "args": {
-                    "summary": summary,
-                    "operations": normalized_ops,
+                    "title": title,
+                    "total_cost": total_cost,
+                    "remaining_after": max(0.0, remaining_budget - total_cost),
+                    "items": raw_items,
+                    "actions": raw_actions,
+                    "alternative_tip": alternative_tip,
                     "verify_report": last_report_dict,
                 },
                 "plan_steps": plan_steps,
             }
             resume_value = interrupt(interrupt_payload)
             tool_messages.append(
-                _build_tool_message_from_resume("propose_reschedule_plan", call_id, resume_value)
+                _build_tool_message_from_resume("propose_budget_action_plan", call_id, resume_value)
             )
             approved = isinstance(resume_value, dict) and bool(resume_value.get("approved", True))
             res_status = str(resume_value.get("status", "ok")) if isinstance(resume_value, dict) else "ok"
@@ -536,14 +539,14 @@ def build_agent_graph(
                 plan_steps,
                 "step_approve",
                 status="done" if (approved and res_status == "ok") else "failed",
-                detail="批量重排已落地" if (approved and res_status == "ok") else "已取消或未完成",
+                detail="方案已落地执行" if (approved and res_status == "ok") else "已取消或未完成",
             )
 
         for extra_tc in other_client_calls:
             extra_id = str(extra_tc.get("id", f"call_{uuid.uuid4().hex[:8]}"))
             tool_messages.append(
                 ToolMessage(
-                    content="批量重排方案已处理完成。",
+                    content="预算建议方案已处理完成。",
                     tool_call_id=extra_id,
                     name=str(extra_tc.get("name", "")),
                 )
@@ -561,7 +564,7 @@ def build_agent_graph(
     builder.add_node("chat", chat_node)
     builder.add_node("tools", server_tool_node)
     builder.add_node("client_action", client_action_node)
-    builder.add_node("verify_reschedule", verify_reschedule_node)
+    builder.add_node("verify_budget", verify_budget_node)
 
     builder.add_edge(START, "planner")
     builder.add_edge("planner", "chat")
@@ -571,12 +574,12 @@ def build_agent_graph(
         {
             "tools": "tools",
             "client_action": "client_action",
-            "verify_reschedule": "verify_reschedule",
+            "verify_budget": "verify_budget",
             END: END,
         },
     )
     builder.add_edge("tools", "chat")
     builder.add_edge("client_action", "chat")
-    builder.add_edge("verify_reschedule", "chat")
+    builder.add_edge("verify_budget", "chat")
 
     return builder.compile(checkpointer=checkpointer)

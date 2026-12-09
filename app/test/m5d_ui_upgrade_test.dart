@@ -10,8 +10,12 @@ import 'package:pocket_pilot/providers/settings_provider.dart';
 import 'package:pocket_pilot/providers/speech_provider.dart';
 import 'package:pocket_pilot/services/calendar_repository.dart';
 import 'package:pocket_pilot/services/speech_repository.dart';
+import 'package:pocket_pilot/providers/ledger_provider.dart';
+import 'package:pocket_pilot/providers/shots_provider.dart';
+import 'package:pocket_pilot/storage/local_ledger_store.dart';
 import 'package:pocket_pilot/storage/local_memory_store.dart';
 import 'package:pocket_pilot/storage/local_notes_store.dart';
+import 'package:pocket_pilot/storage/local_shots_store.dart';
 import 'package:pocket_pilot/theme/app_theme.dart';
 import 'package:pocket_pilot/widgets/markdown_message_text.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -97,6 +101,8 @@ void main() {
             ),
             notesRepositoryProvider.overrideWithValue(InMemoryNotesStore()),
             memoryRepositoryProvider.overrideWithValue(InMemoryMemoryStore()),
+            localLedgerRepositoryProvider.overrideWithValue(InMemoryLedgerStore()),
+            localShotsRepositoryProvider.overrideWithValue(InMemoryShotsStore()),
           ],
           child: MaterialApp(
             theme: AppTheme.light(),
@@ -109,13 +115,13 @@ void main() {
       await tester.pumpAndSettle();
 
       // 验证 4 张快捷场景卡片
-      expect(find.text('今日晨间简报'), findsOneWidget);
-      expect(find.text('语音记日程'), findsOneWidget);
-      expect(find.text('截图析日程'), findsOneWidget);
-      expect(find.text('记一条备忘'), findsOneWidget);
+      expect(find.text('同步截屏相册'), findsOneWidget);
+      expect(find.text('拍小票记账'), findsOneWidget);
+      expect(find.text('语音记一笔'), findsOneWidget);
+      expect(find.text('记一条私密备忘'), findsOneWidget);
 
-      // 点击「记一条备忘」快捷卡片预填输入框
-      await tester.tap(find.text('记一条备忘'));
+      // 点击「记一条私密备忘」快捷卡片预填输入框
+      await tester.tap(find.text('记一条私密备忘'));
       await tester.pump();
       final textField = tester.widget<TextField>(find.byType(TextField).first);
       expect(textField.controller?.text, contains('帮我记一下'));

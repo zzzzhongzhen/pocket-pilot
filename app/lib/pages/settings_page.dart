@@ -7,10 +7,12 @@ import '../models/calendar_event.dart';
 import '../models/local_model_info.dart';
 import '../models/reminder_item.dart';
 import '../providers/calendar_provider.dart';
+import '../providers/ledger_provider.dart';
 import '../providers/memory_provider.dart';
 import '../providers/notes_provider.dart';
 import '../providers/reminder_provider.dart';
 import '../providers/settings_provider.dart';
+import '../providers/shots_provider.dart';
 import '../providers/speech_provider.dart';
 import '../services/demo_scenario_seeder.dart';
 import '../services/local_llm_chat_engine.dart';
@@ -598,19 +600,19 @@ class _DemoScenarioCardState extends ConsumerState<_DemoScenarioCard> {
     });
     try {
       final summary = await DemoScenarioSeeder.seed(
-        calendarRepository: ref.read(calendarRepositoryProvider),
-        reminderRepository: ref.read(reminderRepositoryProvider),
+        ledgerRepository: ref.read(localLedgerRepositoryProvider),
+        shotsRepository: ref.read(localShotsRepositoryProvider),
         memoryRepository: ref.read(memoryRepositoryProvider),
         notesRepository: ref.read(notesRepositoryProvider),
       );
-      await ref.read(calendarProvider.notifier).refresh();
-      await ref.read(reminderProvider.notifier).refresh();
+      await ref.read(ledgerProvider.notifier).load();
+      await ref.read(shotsProvider.notifier).load();
       await ref.read(memoryProvider.notifier).loadMemories();
       await ref.read(notesProvider.notifier).loadNotes();
       if (!mounted) return;
       setState(() {
         _statusText =
-            '已加载演示剧本：${summary.eventsAffected} 条日程 · ${summary.remindersAffected} 条待办 · ${summary.memoriesAffected} 条偏好 · ${summary.notesAffected} 条私密备忘';
+            '已加载演示剧本：${summary.ledgerEntriesAffected} 笔账单 · ${summary.shotsAffected} 条截忆 · ${summary.memoriesAffected} 条偏好 · ${summary.notesAffected} 条私密备忘';
       });
     } catch (e) {
       if (!mounted) return;
@@ -628,19 +630,19 @@ class _DemoScenarioCardState extends ConsumerState<_DemoScenarioCard> {
     });
     try {
       final summary = await DemoScenarioSeeder.clear(
-        calendarRepository: ref.read(calendarRepositoryProvider),
-        reminderRepository: ref.read(reminderRepositoryProvider),
+        ledgerRepository: ref.read(localLedgerRepositoryProvider),
+        shotsRepository: ref.read(localShotsRepositoryProvider),
         memoryRepository: ref.read(memoryRepositoryProvider),
         notesRepository: ref.read(notesRepositoryProvider),
       );
-      await ref.read(calendarProvider.notifier).refresh();
-      await ref.read(reminderProvider.notifier).refresh();
+      await ref.read(ledgerProvider.notifier).load();
+      await ref.read(shotsProvider.notifier).load();
       await ref.read(memoryProvider.notifier).loadMemories();
       await ref.read(notesProvider.notifier).loadNotes();
       if (!mounted) return;
       setState(() {
         _statusText =
-            '已清理演示数据：${summary.eventsAffected} 条日程 · ${summary.remindersAffected} 条待办 · ${summary.memoriesAffected} 条偏好 · ${summary.notesAffected} 条私密备忘';
+            '已清理演示数据：${summary.memoriesAffected} 条偏好 · ${summary.notesAffected} 条私密备忘及演示账单/截忆';
       });
     } catch (e) {
       if (!mounted) return;

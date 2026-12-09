@@ -2,12 +2,15 @@ import 'dart:async';
 
 import '../models/calendar_event.dart';
 import '../models/chat_event.dart';
+import '../models/ledger_entry.dart';
 import '../models/reminder_item.dart';
+import '../storage/local_ledger_store.dart';
 import '../storage/local_memory_store.dart';
+import '../storage/local_shots_store.dart';
 import 'calendar_repository.dart';
 import 'free_slot_calculator.dart';
+import 'hybrid_router.dart';
 import 'reminder_repository.dart';
-import 'reschedule_executor.dart';
 
 /// 客户端原生动作执行回包（供提交到 `POST /api/v1/runs/{run_id}/resume`）。
 class ClientActionOutcome {
@@ -29,6 +32,8 @@ class ClientActionCoordinator {
   ClientActionCoordinator({
     required this.calendarRepository,
     this.reminderRepository,
+    this.ledgerRepository,
+    this.shotsRepository,
     ClientActionIdempotencyStore? idempotencyStore,
     this.clientToolTimeout = const Duration(seconds: 8),
   }) : _idempotencyStore =
@@ -36,6 +41,8 @@ class ClientActionCoordinator {
 
   final CalendarRepository calendarRepository;
   final ReminderRepository? reminderRepository;
+  final LocalLedgerRepository? ledgerRepository;
+  final LocalShotsRepository? shotsRepository;
   final ClientActionIdempotencyStore _idempotencyStore;
   final Duration clientToolTimeout;
   final Map<String, Future<ClientActionOutcome>> _inFlightApprovals = {};
@@ -43,9 +50,11 @@ class ClientActionCoordinator {
   Future<ClientActionOutcome> executeReadOnlyTool(
     ActionRequiredEvent event,
   ) async {
+    if (event.tool == 'get_sanitized_financial_and_shots_context') {
+      return _collectSanitizedFinancialAndShotsContext();
+    }
     if (event.tool != 'get_calendar_free_slots' &&
-        event.tool != 'search_calendar_events' &&
-        event.tool != 'get_schedule_and_tasks_snapshot') {
+        event.tool != 'search_calendar_events') {
       return const ClientActionOutcome(
         approved: false,
         status: 'error',
@@ -335,6 +344,94 @@ class ClientActionCoordinator {
         );
       }
 
+      if (event.tool == 'propose_budget_action_plan') {
+        final rawActions =
+            (event.args['actions'] as List<Object?>?) ?? const [];
+        var executedCount = 0;
+        for (var i = 0; i < rawActions.length; i++) {
+          final raw = rawActions[i];
+          if (raw is! Map) continue;
+          final action = Map<String, Object?>.from(raw);
+          final actId = action['action_id']?.toString() ?? 'act_$i';
+          if (selectedOpIds != null && !selectedOpIds.contains(actId)) {
+            continue;
+          }
+          final kind = action['kind']?.toString() ?? '';
+          final title = action['title']?.toString().trim() ?? '预算行动项';
+          if (kind == 'reserve_budget' && ledgerRepository != null) {
+            final amt = (action['amount'] as num?)?.toDouble() ?? 0.0;
+            if (amt > 0) {
+              await ledgerRepository!.addEntry(
+                LedgerEntry(
+                  type: LedgerEntryType.expense,
+                  amount: amt,
+                  merchant: title,
+                  category: action['category']?.toString() ?? '旅行',
+                  occurredAt: DateTime.now(),
+                  note: 'AI 预算方案预留',
+                  source: LedgerEntrySource.manual,
+                  createdAt: DateTime.now(),
+                ),
+              );
+              executedCount += 1;
+            }
+          } else if (kind == 'create_reminder' && reminderRepository != null) {
+            final rPerm = await reminderRepository!.getPermissionStatus();
+            if (rPerm.isGranted) {
+              final dueIso = action['due_iso']?.toString() ?? '';
+              await reminderRepository!.createReminder(
+                ReminderDraft(
+                  title: title,
+                  dueDate: dueIso.isNotEmpty
+                      ? DateTime.tryParse(dueIso)
+                      : null,
+                  notes: action['notes']?.toString(),
+                ),
+                idempotencyKey: '${idemKey}_$actId',
+              );
+              executedCount += 1;
+            }
+          } else if (kind == 'create_calendar_event') {
+            final cPerm = await calendarRepository.getPermissionStatus();
+            if (cPerm.isGranted) {
+              final start =
+                  DateTime.tryParse(action['due_iso']?.toString() ?? '') ??
+                  DateTime.now().add(const Duration(days: 1));
+              await calendarRepository.createEvent(
+                CalendarEventDraft(
+                  title: title,
+                  start: start,
+                  end: start.add(const Duration(hours: 2)),
+                  notes: action['notes']?.toString(),
+                ),
+                idempotencyKey: '${idemKey}_$actId',
+              );
+              executedCount += 1;
+            }
+          }
+        }
+        final payload = <String, Object?>{
+          'executed_count': executedCount,
+          'status': 'ok',
+        };
+        if (idemKey.isNotEmpty) {
+          await _idempotencyStore.save(
+            ExecutedClientActionRecord(
+              idempotencyKey: idemKey,
+              actionId: event.actionId,
+              tool: event.tool,
+              status: 'ok',
+              result: payload,
+            ),
+          );
+        }
+        return ClientActionOutcome(
+          approved: true,
+          status: 'ok',
+          result: payload,
+        );
+      }
+
       final perm = await calendarRepository.getPermissionStatus();
       if (perm == CalendarPermissionStatus.unsupported) {
         return const ClientActionOutcome(
@@ -396,37 +493,6 @@ class ClientActionCoordinator {
           );
           payload = {'created': true, 'event_id': created.eventId};
 
-        case 'propose_reschedule_plan':
-          final plan = ReschedulePlanPayload.fromArgs(event.args);
-          final filteredOps = selectedOpIds == null
-              ? plan.operations
-              : plan.operations
-                    .where((op) => selectedOpIds.contains(op.opId))
-                    .toList(growable: false);
-          if (filteredOps.isEmpty) {
-            return const ClientActionOutcome(
-              approved: false,
-              status: 'cancelled',
-              result: {'message': '未勾选任何重排项'},
-            );
-          }
-          final executor = RescheduleExecutor(
-            calendarRepository: calendarRepository,
-            reminderRepository: reminderRepository,
-          );
-          final batchRes = await executor.execute(
-            operations: filteredOps,
-            baseIdempotencyKey: idemKey,
-          );
-          if (!batchRes.success) {
-            return ClientActionOutcome(
-              approved: true,
-              status: 'error',
-              result: batchRes.toJson(),
-            );
-          }
-          payload = batchRes.toJson();
-
         default:
           return ClientActionOutcome(
             approved: true,
@@ -471,6 +537,73 @@ class ClientActionCoordinator {
     } catch (e) {
       return ClientActionOutcome(
         approved: true,
+        status: 'error',
+        result: {'message': '$e'},
+      );
+    }
+  }
+
+  Future<ClientActionOutcome> _collectSanitizedFinancialAndShotsContext() async {
+    try {
+      final now = DateTime.now();
+      final monthStart = DateTime(now.year, now.month, 1);
+      final profile = ledgerRepository != null
+          ? await ledgerRepository!.getFinancialProfile()
+          : null;
+      final entries = ledgerRepository != null
+          ? await ledgerRepository!.listEntries(month: monthStart)
+          : const <LedgerEntry>[];
+      final shots = shotsRepository != null
+          ? await shotsRepository!.listShots()
+          : const [];
+
+      final totalExpense = entries
+          .where((e) => e.type == LedgerEntryType.expense)
+          .fold(0.0, (s, e) => s + e.amount);
+      final monthlyBudget = profile?.monthlyBudget ?? 6000.0;
+      final remaining = (monthlyBudget - totalExpense).clamp(0.0, 999999.0);
+
+      final ratios = <String, double>{};
+      if (totalExpense > 0) {
+        final byCat = <String, double>{};
+        for (final e in entries) {
+          if (e.type != LedgerEntryType.expense) continue;
+          byCat[e.category] = (byCat[e.category] ?? 0.0) + e.amount;
+        }
+        for (final entry in byCat.entries) {
+          ratios[entry.key] = double.parse(
+            (entry.value / totalExpense).toStringAsFixed(2),
+          );
+        }
+      }
+
+      final sanitizedShots = shots.take(5).map((s) {
+        return {
+          'title': HybridRouter.maskPiiForCloud(s.summary),
+          'category': s.category.wireValue,
+          'estimated_cost': 0.0,
+          'tags': s.tags,
+        };
+      }).toList();
+
+      return ClientActionOutcome(
+        approved: true,
+        status: 'ok',
+        result: {
+          'budget_tier': remaining >= 2000
+              ? 'healthy'
+              : (remaining >= 800 ? 'moderate' : 'tight'),
+          'remaining_budget_cny': remaining,
+          'monthly_budget_cny': monthlyBudget,
+          'emergency_floor_cny': 300.0,
+          'savings_goal_cny': profile?.savingsGoal ?? 2000.0,
+          'top_expense_ratios': ratios,
+          'sanitized_shots': sanitizedShots,
+        },
+      );
+    } catch (e) {
+      return ClientActionOutcome(
+        approved: false,
         status: 'error',
         result: {'message': '$e'},
       );
