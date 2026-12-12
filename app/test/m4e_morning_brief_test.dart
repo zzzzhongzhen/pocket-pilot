@@ -185,7 +185,11 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      await tester.tap(find.byTooltip('今日简报'));
+      await tester.runAsync(
+        () => ProviderScope.containerOf(
+          tester.element(find.byType(HomeChatPage)),
+        ).read(chatProvider.notifier).generateMorningBrief(),
+      );
       await tester.pumpAndSettle();
 
       expect(find.textContaining('今日晨间简报'), findsOneWidget);
@@ -271,7 +275,11 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      await tester.tap(find.byTooltip('今日简报'));
+      await tester.runAsync(
+        () => ProviderScope.containerOf(
+          tester.element(find.byType(HomeChatPage)),
+        ).read(chatProvider.notifier).generateMorningBrief(),
+      );
       await tester.pumpAndSettle();
       expect(find.text('仅本地隐私模式 · 不联网查天气'), findsOneWidget);
     });

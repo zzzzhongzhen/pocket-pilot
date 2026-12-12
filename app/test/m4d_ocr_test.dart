@@ -88,7 +88,9 @@ void main() {
         await tester.pumpAndSettle();
 
         // 点击输入框左侧的离线截图识别按钮
-        await tester.tap(find.byTooltip('离线截图识别'));
+        await tester.tap(find.byKey(const Key('composer_plus_btn')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('plus_menu_gallery')));
         await tester.pumpAndSettle();
         expect(find.byKey(const Key('composer_attachment_preview')), findsOneWidget);
         await tester.tap(find.text('发送'));
@@ -144,7 +146,9 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        await tester.tap(find.byTooltip('离线截图识别'));
+        await tester.tap(find.byKey(const Key('composer_plus_btn')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('plus_menu_gallery')));
         await tester.pumpAndSettle();
         expect(find.byKey(const Key('composer_attachment_preview')), findsOneWidget);
         await tester.tap(find.text('发送'));
@@ -215,7 +219,9 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        await tester.tap(find.byTooltip('离线截图识别'));
+        await tester.tap(find.byKey(const Key('composer_plus_btn')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('plus_menu_gallery')));
         await tester.pumpAndSettle();
         expect(find.byKey(const Key('composer_attachment_preview')), findsOneWidget);
         await tester.tap(find.text('发送'));
@@ -291,7 +297,9 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        await tester.tap(find.byTooltip('离线截图识别'));
+        await tester.tap(find.byKey(const Key('composer_plus_btn')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('plus_menu_gallery')));
         await tester.pumpAndSettle();
         expect(find.byKey(const Key('composer_attachment_preview')), findsOneWidget);
         await tester.tap(find.text('发送'));

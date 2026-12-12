@@ -58,6 +58,17 @@ class _FakeMultiBillOcrRepository implements OcrRepository {
   }) async {
     return const ScreenshotBatchResult(granted: true, items: []);
   }
+
+  @override
+  Future<List<OcrResult>> pickMultipleAndRecognizeText({
+    int maxCount = 5,
+    List<String> languages = const ['zh-Hans', 'zh-Hant', 'en-US'],
+  }) async => const [];
+
+  @override
+  Future<OcrResult> capturePhotoAndRecognizeText({
+    List<String> languages = const ['zh-Hans', 'zh-Hant', 'en-US'],
+  }) async => const OcrResult(cancelled: true, text: '');
 }
 
 class _RejectCallChatEngine implements ChatEngine {

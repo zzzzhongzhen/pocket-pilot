@@ -53,6 +53,15 @@ abstract interface class OcrRepository {
     List<String> languages = const ['zh-Hans', 'zh-Hant', 'en-US'],
   });
 
+  Future<List<OcrResult>> pickMultipleAndRecognizeText({
+    int maxCount = 5,
+    List<String> languages = const ['zh-Hans', 'zh-Hant', 'en-US'],
+  });
+
+  Future<OcrResult> capturePhotoAndRecognizeText({
+    List<String> languages = const ['zh-Hans', 'zh-Hant', 'en-US'],
+  });
+
   Future<ScreenshotBatchResult> fetchRecentScreenshots({
     int limit = 15,
     DateTime? since,
@@ -95,6 +104,75 @@ class MethodChannelOcrRepository implements OcrRepository {
       throw NativeActionException(
         e.code.isNotEmpty ? e.code : 'OCR_FAILED',
         e.message ?? '离线截图识别失败。',
+      );
+    }
+  }
+
+  @override
+  Future<List<OcrResult>> pickMultipleAndRecognizeText({
+    int maxCount = 5,
+    List<String> languages = const ['zh-Hans', 'zh-Hant', 'en-US'],
+  }) async {
+    try {
+      final raw = await _channel.invokeMethod<Map<Object?, Object?>>(
+        'pickMultipleAndRecognizeText',
+        {'maxCount': maxCount, 'languages': languages},
+      );
+      if (raw == null || raw['cancelled'] == true) return const [];
+      final list = (raw['items'] as List<Object?>?) ?? const [];
+      return [
+        for (final entry in list)
+          if (entry is Map)
+            OcrResult(
+              cancelled: false,
+              text: entry['text']?.toString() ?? '',
+              lineCount: (entry['lineCount'] as num?)?.toInt() ?? 0,
+              confidence: (entry['confidence'] as num?)?.toDouble() ?? 0.0,
+              imagePath: entry['thumbnailPath']?.toString() ?? '',
+            ),
+      ];
+    } on MissingPluginException {
+      throw const NativeActionException(
+        'UNSUPPORTED_PLATFORM',
+        '当前平台暂不支持离线多图 OCR。',
+      );
+    } on PlatformException catch (e) {
+      throw NativeActionException(
+        e.code.isNotEmpty ? e.code : 'OCR_FAILED',
+        e.message ?? '多图离线识别失败。',
+      );
+    }
+  }
+
+  @override
+  Future<OcrResult> capturePhotoAndRecognizeText({
+    List<String> languages = const ['zh-Hans', 'zh-Hant', 'en-US'],
+  }) async {
+    try {
+      final raw = await _channel.invokeMethod<Map<Object?, Object?>>(
+        'capturePhotoAndRecognizeText',
+        {'languages': languages},
+      );
+      if (raw == null) {
+        return const OcrResult(cancelled: true, text: '');
+      }
+      final map = Map<String, Object?>.from(raw);
+      return OcrResult(
+        cancelled: map['cancelled'] == true,
+        text: map['text']?.toString() ?? '',
+        lineCount: (map['lineCount'] as num?)?.toInt() ?? 0,
+        confidence: (map['confidence'] as num?)?.toDouble() ?? 0.0,
+        imagePath: map['thumbnailPath']?.toString() ?? '',
+      );
+    } on MissingPluginException {
+      throw const NativeActionException(
+        'UNSUPPORTED_PLATFORM',
+        '当前平台暂不支持相机拍照识别。',
+      );
+    } on PlatformException catch (e) {
+      throw NativeActionException(
+        e.code.isNotEmpty ? e.code : 'CAMERA_FAILED',
+        e.message ?? '拍照识别失败。',
       );
     }
   }
@@ -145,14 +223,32 @@ class MethodChannelOcrRepository implements OcrRepository {
 class FakeOcrRepository implements OcrRepository {
   FakeOcrRepository({
     required this.nextResult,
+    this.nextMultipleResults,
     this.nextBatch = const ScreenshotBatchResult(granted: true, items: []),
   });
 
   OcrResult nextResult;
+  List<OcrResult>? nextMultipleResults;
   ScreenshotBatchResult nextBatch;
 
   @override
   Future<OcrResult> pickAndRecognizeText({
+    List<String> languages = const ['zh-Hans', 'zh-Hant', 'en-US'],
+  }) async {
+    return nextResult;
+  }
+
+  @override
+  Future<List<OcrResult>> pickMultipleAndRecognizeText({
+    int maxCount = 5,
+    List<String> languages = const ['zh-Hans', 'zh-Hant', 'en-US'],
+  }) async {
+    if (nextMultipleResults != null) return nextMultipleResults!;
+    return nextResult.cancelled ? const [] : [nextResult];
+  }
+
+  @override
+  Future<OcrResult> capturePhotoAndRecognizeText({
     List<String> languages = const ['zh-Hans', 'zh-Hant', 'en-US'],
   }) async {
     return nextResult;

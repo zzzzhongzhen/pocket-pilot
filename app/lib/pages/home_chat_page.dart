@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import '../models/chat_event.dart';
 import '../models/chat_message.dart';
 import '../models/local_model_info.dart';
+import '../models/unified_action_draft.dart';
 import '../providers/chat_provider.dart';
 import '../providers/ledger_provider.dart';
 import '../providers/settings_provider.dart';
@@ -25,7 +26,7 @@ import '../widgets/markdown_message_text.dart';
 import '../widgets/multi_action_bundle_card.dart';
 import '../widgets/plan_stepper_widget.dart';
 import '../widgets/routing_inspector_sheet.dart';
-import 'notes_page.dart';
+import '../widgets/unified_action_draft_card.dart';
 import 'settings_page.dart';
 
 class HomeChatPage extends ConsumerStatefulWidget {
@@ -48,7 +49,7 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage>
   final Set<int> _dismissedClipboardHashes = <int>{};
   StreamSubscription<DeepLinkAction>? _deepLinkSub;
   ClipboardIntentSuggestion? _clipboardSuggestion;
-  OcrResult? _pendingOcrAttachment;
+  final List<OcrResult> _pendingOcrAttachments = [];
   bool _isPickingImage = false;
 
   @override
@@ -260,13 +261,20 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage>
     });
   }
 
-  Future<void> _pickImageToComposer() async {
+  Future<void> _pickImagesToComposer() async {
     if (_isPickingImage || ref.read(chatProvider).isBusy) return;
     setState(() => _isPickingImage = true);
     try {
-      final ocr = await ref.read(ocrRepositoryProvider).pickAndRecognizeText();
-      if (!mounted || ocr.cancelled) return;
-      setState(() => _pendingOcrAttachment = ocr);
+      final results = await ref
+          .read(ocrRepositoryProvider)
+          .pickMultipleAndRecognizeText(maxCount: 5);
+      if (!mounted || results.isEmpty) return;
+      setState(() {
+        final room = 5 - _pendingOcrAttachments.length;
+        if (room > 0) {
+          _pendingOcrAttachments.addAll(results.take(room));
+        }
+      });
       _inputFocusNode.requestFocus();
     } catch (err) {
       if (!mounted) return;
@@ -280,16 +288,107 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage>
     }
   }
 
-  Future<void> _onSend() async {
-    final text = _textController.text.trim();
-    final attachment = _pendingOcrAttachment;
-    if (text.isEmpty && attachment == null) return;
-    _textController.clear();
-    if (attachment != null) {
-      setState(() => _pendingOcrAttachment = null);
+  Future<void> _capturePhotoAndSend() async {
+    if (_isPickingImage || ref.read(chatProvider).isBusy) return;
+    setState(() => _isPickingImage = true);
+    try {
+      final ocr = await ref
+          .read(ocrRepositoryProvider)
+          .capturePhotoAndRecognizeText();
+      if (!mounted || ocr.cancelled) return;
+      final prompt = _textController.text.trim();
+      _textController.clear();
       await ref
           .read(chatProvider.notifier)
-          .sendScreenshotAttachment(ocr: attachment, userPrompt: text);
+          .sendScreenshotAttachment(ocr: ocr, userPrompt: prompt);
+      _scrollToBottom();
+    } catch (err) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('拍照识别失败：$err')),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _isPickingImage = false);
+      }
+    }
+  }
+
+  void _showComposerPlusSheet() {
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      backgroundColor: Theme.of(context).colorScheme.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              key: const Key('plus_menu_camera'),
+              leading: const Icon(Icons.photo_camera_outlined),
+              title: const Text('拍照识别'),
+              subtitle: const Text('拍小票、账单或纸质备忘，确认后直接走 AI 语义理解'),
+              onTap: () {
+                Navigator.of(ctx).pop();
+                unawaited(_capturePhotoAndSend());
+              },
+            ),
+            ListTile(
+              key: const Key('plus_menu_gallery'),
+              leading: const Icon(Icons.photo_library_outlined),
+              title: const Text('从相册选图（支持多张）'),
+              subtitle: const Text('最多选 5 张，先在输入框预览，点发送后智能关联解析'),
+              onTap: () {
+                Navigator.of(ctx).pop();
+                unawaited(_pickImagesToComposer());
+              },
+            ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _confirmClearChat() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('清空当前对话？'),
+        content: const Text('将开启全新对话流（已保存的账本、截忆与备忘不受影响）。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('清空'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true && mounted) {
+      ref.read(chatProvider.notifier).startNewThread();
+    }
+  }
+
+  Future<void> _onSend() async {
+    final text = _textController.text.trim();
+    final attachments = List<OcrResult>.from(_pendingOcrAttachments);
+    if (text.isEmpty && attachments.isEmpty) return;
+    _textController.clear();
+    if (attachments.isNotEmpty) {
+      setState(() => _pendingOcrAttachments.clear());
+      await ref
+          .read(chatProvider.notifier)
+          .sendMultiScreenshotAttachments(
+            attachments: attachments,
+            userPrompt: text,
+          );
     } else {
       await ref.read(chatProvider.notifier).sendMessage(text);
     }
@@ -316,14 +415,14 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage>
             final current = _textController.text.trim();
             final merged = current.isEmpty ? spoken : '$current $spoken';
             _textController.clear();
-            final attachment = _pendingOcrAttachment;
-            if (attachment != null) {
-              setState(() => _pendingOcrAttachment = null);
+            final attachments = List<OcrResult>.from(_pendingOcrAttachments);
+            if (attachments.isNotEmpty) {
+              setState(() => _pendingOcrAttachments.clear());
               unawaited(
                 ref
                     .read(chatProvider.notifier)
-                    .sendScreenshotAttachment(
-                      ocr: attachment,
+                    .sendMultiScreenshotAttachments(
+                      attachments: attachments,
                       userPrompt: merged,
                     ),
               );
@@ -339,14 +438,6 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage>
     void openSettings() {
       Navigator.of(context).push(
         MaterialPageRoute<void>(builder: (_) => const SettingsPage()),
-      );
-    }
-
-    void openNotes([int initialTabIndex = 0]) {
-      Navigator.of(context).push(
-        MaterialPageRoute<void>(
-          builder: (_) => NotesPage(initialTabIndex: initialTabIndex),
-        ),
       );
     }
 
@@ -378,30 +469,16 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage>
           if (chatState.connectionState != ChatConnectionState.idle)
             _StatusChip(connectionState: chatState.connectionState),
           IconButton(
-            tooltip: '今日简报',
+            tooltip: '清空对话',
             visualDensity: VisualDensity.compact,
-            icon: const Icon(Icons.wb_sunny_outlined, size: 21),
-            onPressed: chatState.isBusy
-                ? null
-                : () => ref.read(chatProvider.notifier).generateMorningBrief(),
-          ),
-          IconButton(
-            tooltip: '日程与记忆',
-            visualDensity: VisualDensity.compact,
-            icon: const Icon(Icons.calendar_month_outlined, size: 21),
-            onPressed: openNotes,
+            icon: const Icon(Icons.delete_sweep_outlined, size: 21),
+            onPressed: chatState.messages.isEmpty ? null : _confirmClearChat,
           ),
           IconButton(
             tooltip: '设置',
             visualDensity: VisualDensity.compact,
             icon: const Icon(Icons.tune_rounded, size: 21),
             onPressed: openSettings,
-          ),
-          IconButton(
-            tooltip: '新建对话',
-            visualDensity: VisualDensity.compact,
-            icon: const Icon(Icons.add_comment_outlined, size: 20),
-            onPressed: () => ref.read(chatProvider.notifier).startNewThread(),
           ),
           const SizedBox(width: 4),
         ],
@@ -525,6 +602,9 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage>
                         return _MessageBubble(
                           message: msg,
                           onGoDownloadModel: openSettings,
+                          onCommitUnifiedDrafts: (chosen) => ref
+                              .read(chatProvider.notifier)
+                              .commitUnifiedDrafts(msg.id, chosen),
                           onSaveNoteDraft: () => ref
                               .read(chatProvider.notifier)
                               .confirmSaveNoteDraft(msg.id),
@@ -610,10 +690,11 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage>
                     ref.read(speechProvider.notifier).openSystemSettings(),
                 onDismiss: () => ref.read(speechProvider.notifier).clearError(),
               ),
-            if (_pendingOcrAttachment != null)
+            if (_pendingOcrAttachments.isNotEmpty)
               _ComposerAttachmentPreview(
-                attachment: _pendingOcrAttachment!,
-                onRemove: () => setState(() => _pendingOcrAttachment = null),
+                attachments: _pendingOcrAttachments,
+                onRemoveAt: (idx) =>
+                    setState(() => _pendingOcrAttachments.removeAt(idx)),
               ),
             Padding(
               padding: const EdgeInsets.fromLTRB(12, 6, 12, 10),
@@ -633,8 +714,8 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage>
                   crossAxisAlignment: CrossAxisAlignment.end,
                   children: [
                     IconButton(
-                      key: const Key('composer_pick_image_btn'),
-                      tooltip: '离线截图识别',
+                      key: const Key('composer_plus_btn'),
+                      tooltip: '拍照或选图',
                       visualDensity: VisualDensity.compact,
                       icon: _isPickingImage
                           ? const SizedBox(
@@ -643,12 +724,12 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage>
                               child: CircularProgressIndicator(strokeWidth: 2),
                             )
                           : Icon(
-                              Icons.image_outlined,
+                              Icons.add_circle_outline_rounded,
                               color: theme.colorScheme.onSurfaceVariant,
                             ),
                       onPressed: (chatState.isBusy || _isPickingImage)
                           ? null
-                          : _pickImageToComposer,
+                          : _showComposerPlusSheet,
                     ),
                     IconButton(
                       tooltip: speechState.isListening ? '停止听写' : '语音输入',
@@ -811,6 +892,7 @@ class _MessageBubble extends StatelessWidget {
     required this.onExecuteBundle,
     required this.onSnoozeBriefReminder,
     required this.onCompleteBriefReminder,
+    this.onCommitUnifiedDrafts,
   });
 
   final ChatMessage message;
@@ -828,6 +910,8 @@ class _MessageBubble extends StatelessWidget {
   final VoidCallback onExecuteBundle;
   final ValueChanged<String> onSnoozeBriefReminder;
   final ValueChanged<String> onCompleteBriefReminder;
+  final Future<void> Function(List<UnifiedActionDraft> chosen)?
+      onCommitUnifiedDrafts;
 
   @override
   Widget build(BuildContext context) {
@@ -878,6 +962,14 @@ class _MessageBubble extends StatelessWidget {
                 goal: message.planGoal,
               ),
             for (final tool in message.toolCalls) _ToolCallTile(record: tool),
+            if (message.imagePaths.isNotEmpty) ...[
+              _MessageImageGallery(
+                key: const Key('message_image_gallery'),
+                imagePaths: message.imagePaths,
+                isUser: isUser,
+              ),
+              if (message.text.isNotEmpty) const SizedBox(height: 8),
+            ],
             if (message.text.isNotEmpty) ...[
               Builder(
                 builder: (context) {
@@ -948,6 +1040,15 @@ class _MessageBubble extends StatelessWidget {
                 onToggleReminder: onToggleBundleReminder,
                 onToggleMemory: onToggleBundleMemory,
                 onExecuteAll: onExecuteBundle,
+              ),
+            if (!isUser && message.unifiedDraftBundle != null)
+              UnifiedActionDraftCard(
+                bundle: message.unifiedDraftBundle!,
+                onCommit: (chosen) async {
+                  if (onCommitUnifiedDrafts != null) {
+                    await onCommitUnifiedDrafts!(chosen);
+                  }
+                },
               ),
             if (!isUser && message.pendingApproval != null)
               if (message.pendingApproval!.event.kind ==
@@ -2350,96 +2451,180 @@ class _QuickActionCard extends StatelessWidget {
 
 class _ComposerAttachmentPreview extends StatelessWidget {
   const _ComposerAttachmentPreview({
-    required this.attachment,
-    required this.onRemove,
+    required this.attachments,
+    required this.onRemoveAt,
   });
 
-  final OcrResult attachment;
-  final VoidCallback onRemove;
+  final List<OcrResult> attachments;
+  final ValueChanged<int> onRemoveAt;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final hasThumb =
-        attachment.imagePath.isNotEmpty &&
-        File(attachment.imagePath).existsSync();
-    final previewLine = attachment.text.trim().isEmpty
-        ? '已附带截图（点击发送即可分析）'
-        : attachment.text.trim().replaceAll('\n', ' ');
 
     return Padding(
       key: const Key('composer_attachment_preview'),
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
-      child: Align(
-        alignment: Alignment.centerLeft,
-        child: Container(
-          padding: const EdgeInsets.fromLTRB(8, 6, 6, 6),
-          decoration: BoxDecoration(
-            color: scheme.surfaceContainerLow,
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: scheme.outlineVariant),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              ClipRRect(
-                borderRadius: BorderRadius.circular(8),
-                child: hasThumb
-                    ? Image.file(
-                        File(attachment.imagePath),
-                        width: 44,
-                        height: 44,
-                        fit: BoxFit.cover,
-                      )
-                    : Container(
-                        width: 44,
-                        height: 44,
-                        color: scheme.primaryContainer.withValues(alpha: 0.45),
-                        child: Icon(
-                          Icons.image_outlined,
-                          size: 20,
-                          color: scheme.primary,
+      child: SizedBox(
+        height: 62,
+        child: ListView.separated(
+          scrollDirection: Axis.horizontal,
+          itemCount: attachments.length,
+          separatorBuilder: (_, _) => const SizedBox(width: 8),
+          itemBuilder: (context, idx) {
+            final item = attachments[idx];
+            final hasThumb =
+                item.imagePath.isNotEmpty && File(item.imagePath).existsSync();
+            final previewLine = item.text.trim().isEmpty
+                ? '待发送图片'
+                : item.text.trim().replaceAll('\n', ' ');
+
+            return Container(
+              padding: const EdgeInsets.fromLTRB(8, 6, 4, 6),
+              decoration: BoxDecoration(
+                color: scheme.surfaceContainerLow,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: scheme.outlineVariant),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(8),
+                    child: hasThumb
+                        ? Image.file(
+                            File(item.imagePath),
+                            width: 44,
+                            height: 44,
+                            fit: BoxFit.cover,
+                          )
+                        : Container(
+                            width: 44,
+                            height: 44,
+                            color: scheme.primaryContainer.withValues(alpha: 0.45),
+                            child: Icon(
+                              Icons.image_outlined,
+                              size: 20,
+                              color: scheme.primary,
+                            ),
+                          ),
+                  ),
+                  const SizedBox(width: 8),
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 140),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Text(
+                          attachments.length > 1 ? '图片 ${idx + 1}' : '待发送截图',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
                         ),
-                      ),
-              ),
-              const SizedBox(width: 10),
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 200),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const Text(
-                      '待发送截图',
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                      ),
+                        Text(
+                          previewLine,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
                     ),
-                    Text(
-                      previewLine,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 11,
-                        color: scheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ],
-                ),
+                  ),
+                  IconButton(
+                    key: Key('composer_attachment_remove_btn_$idx'),
+                    tooltip: '移除截图',
+                    visualDensity: VisualDensity.compact,
+                    icon: const Icon(Icons.close_rounded, size: 16),
+                    onPressed: () => onRemoveAt(idx),
+                  ),
+                ],
               ),
-              const SizedBox(width: 4),
-              IconButton(
-                key: const Key('composer_attachment_remove_btn'),
-                tooltip: '移除截图',
-                visualDensity: VisualDensity.compact,
-                icon: const Icon(Icons.close_rounded, size: 16),
-                onPressed: onRemove,
-              ),
-            ],
-          ),
+            );
+          },
         ),
       ),
+    );
+  }
+}
+
+class _MessageImageGallery extends StatelessWidget {
+  const _MessageImageGallery({
+    super.key,
+    required this.imagePaths,
+    required this.isUser,
+  });
+
+  final List<String> imagePaths;
+  final bool isUser;
+
+  void _openPreview(BuildContext context, String path) {
+    if (!File(path).existsSync()) return;
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => Dialog(
+        backgroundColor: Colors.black,
+        insetPadding: const EdgeInsets.all(16),
+        child: Stack(
+          children: [
+            InteractiveViewer(
+              child: Image.file(File(path), fit: BoxFit.contain),
+            ),
+            Positioned(
+              top: 8,
+              right: 8,
+              child: IconButton(
+                onPressed: () => Navigator.of(ctx).pop(),
+                icon: const Icon(Icons.close_rounded, color: Colors.white),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final single = imagePaths.length == 1;
+    final w = single ? 156.0 : 82.0;
+    final h = single ? 196.0 : 82.0;
+
+    return Wrap(
+      spacing: 6,
+      runSpacing: 6,
+      children: [
+        for (final path in imagePaths)
+          GestureDetector(
+            onTap: () => _openPreview(context, path),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(10),
+              child: File(path).existsSync()
+                  ? Image.file(
+                      File(path),
+                      width: w,
+                      height: h,
+                      fit: BoxFit.cover,
+                    )
+                  : Container(
+                      width: w,
+                      height: h,
+                      color: isUser
+                          ? Colors.white.withValues(alpha: 0.18)
+                          : scheme.surfaceContainerLow,
+                      child: Icon(
+                        Icons.image_outlined,
+                        color: isUser ? Colors.white : scheme.primary,
+                      ),
+                    ),
+            ),
+          ),
+      ],
     );
   }
 }

@@ -49,14 +49,14 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('助手'), findsOneWidget);
-      expect(find.text('截忆'), findsOneWidget);
-      expect(find.text('账本'), findsOneWidget);
+      expect(find.text('记忆库'), findsOneWidget);
+      expect(find.text('清单'), findsOneWidget);
 
-      await tester.tap(find.text('截忆'));
+      await tester.tap(find.text('记忆库'));
       await tester.pumpAndSettle();
       expect(find.text('同步 iOS 截屏相册'), findsOneWidget);
 
-      await tester.tap(find.text('账本'));
+      await tester.tap(find.text('清单'));
       await tester.pumpAndSettle();
       expect(find.text('拍小票 / 截图记账'), findsOneWidget);
     });

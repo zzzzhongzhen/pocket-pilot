@@ -11,12 +11,14 @@ import '../models/local_model_info.dart';
 import '../models/private_note.dart';
 import '../models/routing_audit.dart';
 import '../models/reminder_item.dart';
+import '../models/unified_action_draft.dart';
 import '../models/user_memory.dart';
 import '../services/brief_weather_client.dart';
 import '../services/chat_engine.dart';
 import '../services/client_action_coordinator.dart';
 import '../services/hybrid_router.dart';
 import '../services/hybrid_router_engine.dart';
+import '../services/ingest_analyzer_client.dart';
 import '../services/local_intent_extractor.dart';
 import '../services/local_llm_chat_engine.dart';
 import '../services/morning_brief_analyzer.dart';
@@ -38,6 +40,10 @@ import 'shots_provider.dart';
 
 final briefWeatherClientProvider = Provider<BriefWeatherClient>(
   (ref) => HttpBriefWeatherClient(),
+);
+
+final ingestAnalyzerClientProvider = Provider<IngestAnalyzerClient>(
+  (ref) => HttpIngestAnalyzerClient(),
 );
 
 final ocrRepositoryProvider = Provider<OcrRepository>(
@@ -268,6 +274,32 @@ class ChatNotifier extends Notifier<ChatState> {
         );
         state = state.copyWith(connectionState: ChatConnectionState.idle);
         return;
+      }
+
+      // M10b · 一大段长话多意图抽取（优先保留 MultiActionParser 复合句兼容，其余长话弹出四合一可编辑草稿卡）
+      if (MultiActionParser.tryParseFromUserText(text) == null &&
+          _looksLikeLongMultiIngest(text)) {
+        final mode = ref.read(settingsProvider).inferenceMode;
+        final bundle = await ref.read(ingestAnalyzerClientProvider).analyze(
+              texts: [text],
+              forceLocalOnly: mode == InferenceMode.localOnly,
+            );
+        if (bundle.drafts.isNotEmpty) {
+          _updateMessage(
+            assistantId,
+            (msg) => msg.copyWith(
+              text: bundle.summary.isNotEmpty
+                  ? bundle.summary
+                  : '已为你拆解出以下可编辑草稿，确认后一键入库：',
+              isStreaming: false,
+              source: mode == InferenceMode.localOnly ? 'local' : 'cloud',
+              routeReason: '长文本结构化拆解',
+              unifiedDraftBundle: bundle,
+            ),
+          );
+          state = state.copyWith(connectionState: ChatConnectionState.idle);
+          return;
+        }
       }
 
       // M9d/M9f · 端侧 GBNF 语法约束意图抽取（当走端侧且本地模型就绪时，先识别待办/记账并直接落地）
@@ -861,21 +893,177 @@ class ChatNotifier extends Notifier<ChatState> {
     }
   }
 
-  /// 发送输入框挂载的截图附件（可配用户附言；纯图走离线解析卡片，图文混合走智能分析）。
+  /// 发送输入框挂载的截图附件（支持单张或多张图片 + 可选用户附言）。
   Future<void> sendScreenshotAttachment({
     required OcrResult ocr,
     String userPrompt = '',
   }) async {
-    final trimmedPrompt = userPrompt.trim();
-    if (trimmedPrompt.isNotEmpty) {
-      final ocrText = ocr.text.trim();
-      final combined = ocrText.isEmpty
-          ? trimmedPrompt
-          : '$trimmedPrompt\n\n【附加截图离线识别内容】\n$ocrText';
-      await sendMessage(combined);
+    await sendMultiScreenshotAttachments(
+      attachments: [ocr],
+      userPrompt: userPrompt,
+    );
+  }
+
+  Future<void> sendMultiScreenshotAttachments({
+    required List<OcrResult> attachments,
+    String userPrompt = '',
+  }) async {
+    if (attachments.isEmpty) {
+      if (userPrompt.trim().isNotEmpty) await sendMessage(userPrompt.trim());
       return;
     }
-    await processOcrResult(ocr);
+    final trimmedPrompt = userPrompt.trim();
+    if (attachments.length == 1 &&
+        trimmedPrompt.isEmpty &&
+        !ReceiptOcrParser.isReceiptOrPaymentText(attachments.first.text)) {
+      await processOcrResult(attachments.first);
+      return;
+    }
+
+    final userDisplay = trimmedPrompt.isNotEmpty
+        ? '$trimmedPrompt（附带 ${attachments.length} 张图片）'
+        : '已发送 ${attachments.length} 张图片，请帮我识别关联并整理草稿';
+    final userMsg = ChatMessage(
+      id: _nextMessageId('user'),
+      role: ChatRole.user,
+      text: userDisplay,
+      imagePaths: [
+        for (final a in attachments)
+          if (a.imagePath.isNotEmpty) a.imagePath,
+      ],
+    );
+    final assistantId = _nextMessageId('assistant');
+    final placeholder = ChatMessage(
+      id: assistantId,
+      role: ChatRole.assistant,
+      text: '',
+      isStreaming: true,
+    );
+    state = state.copyWith(
+      messages: [...state.messages, userMsg, placeholder],
+      connectionState: ChatConnectionState.thinking,
+    );
+
+    try {
+      final mode = ref.read(settingsProvider).inferenceMode;
+      final bundle = await ref.read(ingestAnalyzerClientProvider).analyze(
+            texts: [for (final a in attachments) a.text],
+            userPrompt: trimmedPrompt,
+            forceLocalOnly: mode == InferenceMode.localOnly,
+          );
+      _updateMessage(
+        assistantId,
+        (m) => m.copyWith(
+          text: bundle.summary.isNotEmpty
+              ? bundle.summary
+              : '已整理结构化草稿，请核对并确认添加：',
+          isStreaming: false,
+          source: mode == InferenceMode.localOnly ? 'local' : 'cloud',
+          routeReason: bundle.relationReason,
+          unifiedDraftBundle: bundle,
+        ),
+      );
+    } catch (err) {
+      _updateMessage(
+        assistantId,
+        (m) => m.copyWith(
+          text: '多图解析失败：$err',
+          isStreaming: false,
+          errorMessage: err.toString(),
+        ),
+      );
+    } finally {
+      state = state.copyWith(connectionState: ChatConnectionState.idle);
+    }
+  }
+
+  /// M10b · 用户确认四合一可编辑草稿卡，一次性写入账本 / 日历 / 提醒 / 本地备忘。
+  Future<void> commitUnifiedDrafts(
+    String messageId,
+    List<UnifiedActionDraft> chosen,
+  ) async {
+    if (chosen.isEmpty) return;
+    final target = state.messages.cast<ChatMessage?>().firstWhere(
+      (m) => m?.id == messageId,
+      orElse: () => null,
+    );
+    final bundle = target?.unifiedDraftBundle;
+    if (bundle == null || bundle.isCommitted) return;
+
+    var ledgerCount = 0;
+    var calendarCount = 0;
+    var reminderCount = 0;
+    var noteCount = 0;
+
+    for (var i = 0; i < chosen.length; i++) {
+      final d = chosen[i];
+      switch (d.kind) {
+        case UnifiedActionKind.ledger:
+          await ref.read(ledgerProvider.notifier).saveEntry(
+                LedgerEntry(
+                  type: d.isIncome
+                      ? LedgerEntryType.income
+                      : LedgerEntryType.expense,
+                  amount: d.amount,
+                  merchant: d.title,
+                  category: d.category,
+                  occurredAt: d.startTime ?? DateTime.now(),
+                  address: d.location,
+                  note: d.notes,
+                  source: LedgerEntrySource.screenshot,
+                  createdAt: DateTime.now(),
+                ),
+              );
+          ledgerCount += 1;
+        case UnifiedActionKind.calendar:
+          final start =
+              d.startTime ?? DateTime.now().add(const Duration(hours: 1));
+          final end =
+              (d.endTime != null && d.endTime!.isAfter(start))
+                  ? d.endTime!
+                  : start.add(const Duration(hours: 1));
+          await ref.read(calendarProvider.notifier).createEvent(
+                CalendarEventDraft(
+                  title: d.title,
+                  start: start,
+                  end: end,
+                  location: d.location.isEmpty ? null : d.location,
+                  notes: d.notes.isEmpty ? null : d.notes,
+                ),
+                idempotencyKey: 'unified-cal-$messageId-${d.id}-$i',
+              );
+          calendarCount += 1;
+        case UnifiedActionKind.reminder:
+          await ref.read(reminderProvider.notifier).createReminder(
+                ReminderDraft(
+                  title: d.title,
+                  dueDate: d.startTime,
+                  notes: d.notes.isEmpty ? null : d.notes,
+                ),
+                idempotencyKey: 'unified-rem-$messageId-${d.id}-$i',
+              );
+          reminderCount += 1;
+        case UnifiedActionKind.note:
+          await ref.read(notesProvider.notifier).addNote(
+                content: d.notes.isEmpty ? d.title : '${d.title}\n${d.notes}',
+                tags: const ['整理归档'],
+              );
+          noteCount += 1;
+      }
+    }
+
+    _updateMessage(
+      messageId,
+      (m) => m.copyWith(
+        unifiedDraftBundle: bundle.copyWith(
+          drafts: chosen.map((e) => e.copyWith(isSaved: true)).toList(),
+          isCommitted: true,
+        ),
+        text:
+            '${m.text}\n\n已确认落地：'
+            '${[if (ledgerCount > 0) "$ledgerCount 笔账单", if (calendarCount > 0) "$calendarCount 条日历", if (reminderCount > 0) "$reminderCount 条提醒", if (noteCount > 0) "$noteCount 条备忘"].join(" · ")}。',
+      ),
+    );
   }
 
   Future<void> processOcrResult(OcrResult ocr) async {
@@ -1073,8 +1261,19 @@ class ChatNotifier extends Notifier<ChatState> {
         recalledMemories: recalledMemories,
         screenshotDraft: draft,
       );
+      final nextMessages = <ChatMessage>[
+        ...state.messages,
+        if (ocr.imagePath.isNotEmpty)
+          ChatMessage(
+            id: _nextMessageId('user'),
+            role: ChatRole.user,
+            text: '已发送 1 张截图',
+            imagePaths: [ocr.imagePath],
+          ),
+        msg,
+      ];
       state = state.copyWith(
-        messages: [...state.messages, msg],
+        messages: nextMessages,
         connectionState: ChatConnectionState.idle,
         clearError: true,
       );
@@ -1421,6 +1620,20 @@ class ChatNotifier extends Notifier<ChatState> {
         ),
       );
     });
+  }
+
+  static bool _looksLikeLongMultiIngest(String text) {
+    if (text.length < 26) return false;
+    if (RegExp(r'[？?]|怎么|为什么|规划|攻略|推荐|对比|分析|吗$|呢$').hasMatch(text)) {
+      return false;
+    }
+    var signals = 0;
+    if (RegExp(r'\d+(?:\.\d+)?\s*(?:块钱|元|块|¥|￥)').hasMatch(text)) signals++;
+    if (RegExp(r'今天|明天|后天|下周|周[一二三四五六日天]|\d{1,2}[:：点]').hasMatch(text)) {
+      signals++;
+    }
+    if (RegExp(r'提醒|备忘|记住|顺便记|顺便|还有|另外').hasMatch(text)) signals++;
+    return signals >= 2;
   }
 
   Future<bool> _tryLocalGbnfIntentExecution({

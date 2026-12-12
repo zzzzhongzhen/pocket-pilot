@@ -15,7 +15,7 @@ import AppIntents
 /// - M4d：PHPicker 隐私单图选择 + Apple Vision 100% 离线中英文 OCR（原图字节永不出原生作用域）
 /// - M5c：AVAudioEngine + SFSpeechRecognizer 实时流式语音听写（离线优先 + 隐私硬锁）
 /// - M6b：EventKit Reminders 提醒事项 CRUD + pocketpilot:// 深链分发 + iOS 16+ AppIntents 锁屏/Siri 快捷入口
-final class NativeActionPlugin: NSObject, FlutterPlugin, FlutterStreamHandler, PHPickerViewControllerDelegate {
+final class NativeActionPlugin: NSObject, FlutterPlugin, FlutterStreamHandler, PHPickerViewControllerDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
   private static let channelName = "com.pocketpilot/native_actions"
   private static let speechStreamChannelName = "com.pocketpilot/speech_stream"
   private static let deepLinkStreamChannelName = "com.pocketpilot/deep_link_stream"
@@ -38,6 +38,7 @@ final class NativeActionPlugin: NSObject, FlutterPlugin, FlutterStreamHandler, P
   private let reminderQueue = DispatchQueue(label: "com.pocketpilot.reminder", qos: .userInitiated)
   private let ocrQueue = DispatchQueue(label: "com.pocketpilot.ocr", qos: .userInitiated)
   private var pendingOcrResult: FlutterResult?
+  private var pendingOcrMultiple: Bool = false
   private var pendingOcrLanguages: [String] = ["zh-Hans", "zh-Hant", "en-US"]
 
   // M6b 深链事件流处理器
@@ -121,7 +122,15 @@ final class NativeActionPlugin: NSObject, FlutterPlugin, FlutterStreamHandler, P
       handleDeleteEvent(call: call, result: result)
 
     case "pickAndRecognizeText":
-      handlePickAndRecognizeText(call: call, result: result)
+      handlePickAndRecognizeText(call: call, result: result, selectionLimit: 1, multiple: false)
+
+    case "pickMultipleAndRecognizeText":
+      let args = call.arguments as? [String: Any]
+      let maxCount = min(5, max(1, (args?["maxCount"] as? Int) ?? 5))
+      handlePickAndRecognizeText(call: call, result: result, selectionLimit: maxCount, multiple: true)
+
+    case "capturePhotoAndRecognizeText":
+      handleCapturePhotoAndRecognizeText(call: call, result: result)
 
     case "fetchRecentScreenshots":
       handleFetchRecentScreenshots(call: call, result: result)
@@ -476,7 +485,12 @@ final class NativeActionPlugin: NSObject, FlutterPlugin, FlutterStreamHandler, P
 
   // MARK: - M4d Offline Screenshot OCR (PHPicker + Vision)
 
-  private func handlePickAndRecognizeText(call: FlutterMethodCall, result: @escaping FlutterResult) {
+  private func handlePickAndRecognizeText(
+    call: FlutterMethodCall,
+    result: @escaping FlutterResult,
+    selectionLimit: Int = 1,
+    multiple: Bool = false
+  ) {
     if pendingOcrResult != nil {
       result(FlutterError(code: "BUSY", message: "已有截图识别正在进行中", details: nil))
       return
@@ -497,160 +511,262 @@ final class NativeActionPlugin: NSObject, FlutterPlugin, FlutterStreamHandler, P
       }
 
       var config = PHPickerConfiguration()
-      config.selectionLimit = 1
+      config.selectionLimit = selectionLimit
       config.filter = .images
 
       let picker = PHPickerViewController(configuration: config)
       picker.delegate = self
       self.pendingOcrResult = result
+      self.pendingOcrMultiple = multiple
       presenter.present(picker, animated: true)
+    }
+  }
+
+  private func handleCapturePhotoAndRecognizeText(
+    call: FlutterMethodCall,
+    result: @escaping FlutterResult
+  ) {
+    if pendingOcrResult != nil {
+      result(FlutterError(code: "BUSY", message: "已有图片识别正在进行中", details: nil))
+      return
+    }
+    guard UIImagePickerController.isSourceTypeAvailable(.camera) else {
+      result(FlutterError(code: "CAMERA_UNAVAILABLE", message: "当前设备不支持相机拍照（模拟器请使用相册选图）", details: nil))
+      return
+    }
+    if let args = call.arguments as? [String: Any],
+       let langs = args["languages"] as? [String],
+       !langs.isEmpty {
+      pendingOcrLanguages = langs
+    } else {
+      pendingOcrLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+    }
+
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self else { return }
+      guard let presenter = self.topViewController() else {
+        result(FlutterError(code: "INTERNAL_ERROR", message: "无法找到当前视图控制器打开相机", details: nil))
+        return
+      }
+      let camera = UIImagePickerController()
+      camera.sourceType = .camera
+      camera.delegate = self
+      self.pendingOcrResult = result
+      self.pendingOcrMultiple = false
+      presenter.present(camera, animated: true)
+    }
+  }
+
+  func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+    picker.dismiss(animated: true)
+    guard let callback = pendingOcrResult else { return }
+    pendingOcrResult = nil
+    callback([
+      "cancelled": true,
+      "text": "",
+      "lineCount": 0,
+      "confidence": 0.0,
+      "thumbnailPath": "",
+    ])
+  }
+
+  func imagePickerController(
+    _ picker: UIImagePickerController,
+    didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]
+  ) {
+    picker.dismiss(animated: true)
+    guard let callback = pendingOcrResult else { return }
+    pendingOcrResult = nil
+    guard let image = info[.originalImage] as? UIImage, let cgImage = image.cgImage else {
+      callback(FlutterError(code: "OCR_FAILED", message: "无法获取拍摄的照片", details: nil))
+      return
+    }
+    let languages = pendingOcrLanguages
+    ocrQueue.async { [weak self] in
+      guard let self = self else { return }
+      let thumbPath = self.saveCompressedThumbnail(image: image, prefix: "cam")
+      let (text, lineCount, conf) = self.recognizeTextWithStatsSync(
+        cgImage: cgImage,
+        languages: languages
+      )
+      DispatchQueue.main.async {
+        callback([
+          "cancelled": false,
+          "text": text,
+          "lineCount": lineCount,
+          "confidence": conf,
+          "thumbnailPath": thumbPath,
+        ])
+      }
     }
   }
 
   func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
     picker.dismiss(animated: true)
     guard let callback = pendingOcrResult else { return }
+    let isMultiple = pendingOcrMultiple
     pendingOcrResult = nil
+    pendingOcrMultiple = false
 
-    guard let first = results.first else {
-      callback([
-        "cancelled": true,
-        "text": "",
-        "lineCount": 0,
-        "confidence": 0.0,
-      ])
-      return
-    }
-
-    let provider = first.itemProvider
-    guard provider.canLoadObject(ofClass: UIImage.self) else {
-      callback(FlutterError(code: "OCR_FAILED", message: "所选项目不是可识别的图片", details: nil))
+    if results.isEmpty {
+      callback(
+        isMultiple
+          ? ["cancelled": true, "items": []]
+          : ["cancelled": true, "text": "", "lineCount": 0, "confidence": 0.0, "thumbnailPath": ""]
+      )
       return
     }
 
     let languages = pendingOcrLanguages
-    provider.loadObject(ofClass: UIImage.self) { [weak self] object, error in
-      guard let self = self else { return }
-      if let error = error {
-        DispatchQueue.main.async {
-          callback(
-            FlutterError(
-              code: "OCR_FAILED",
-              message: "读取图片失败：\(error.localizedDescription)",
-              details: nil
-            )
-          )
-        }
+    if !isMultiple {
+      let provider = results[0].itemProvider
+      guard provider.canLoadObject(ofClass: UIImage.self) else {
+        callback(FlutterError(code: "OCR_FAILED", message: "所选项目不是可识别的图片", details: nil))
         return
       }
-      guard let image = object as? UIImage, let cgImage = image.cgImage else {
-        DispatchQueue.main.async {
-          callback(FlutterError(code: "OCR_FAILED", message: "图片解码失败", details: nil))
+      provider.loadObject(ofClass: UIImage.self) { [weak self] object, error in
+        guard let self = self else { return }
+        if let error = error {
+          DispatchQueue.main.async {
+            callback(FlutterError(code: "OCR_FAILED", message: "读取图片失败：\(error.localizedDescription)", details: nil))
+          }
+          return
         }
-        return
+        guard let image = object as? UIImage, let cgImage = image.cgImage else {
+          DispatchQueue.main.async {
+            callback(FlutterError(code: "OCR_FAILED", message: "图片解码失败", details: nil))
+          }
+          return
+        }
+        self.ocrQueue.async {
+          let thumbPath = self.saveCompressedThumbnail(image: image, prefix: "pick")
+          let (text, lineCount, conf) = self.recognizeTextWithStatsSync(cgImage: cgImage, languages: languages)
+          DispatchQueue.main.async {
+            callback([
+              "cancelled": false,
+              "text": text,
+              "lineCount": lineCount,
+              "confidence": conf,
+              "thumbnailPath": thumbPath,
+            ])
+          }
+        }
       }
+      return
+    }
 
-      self.ocrQueue.async {
-        let thumbImg = self.scaledThumbnail(image: image, maxDimension: 360)
-        var thumbPath = ""
-        let appSupportDir =
-          FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-          ?? URL(fileURLWithPath: NSTemporaryDirectory())
-        let thumbDir = appSupportDir.appendingPathComponent("shot_thumbs", isDirectory: true)
-        try? FileManager.default.createDirectory(at: thumbDir, withIntermediateDirectories: true)
-        let thumbFile = thumbDir.appendingPathComponent(
-          "pick_\(Int(Date().timeIntervalSince1970 * 1000)).jpg"
-        )
-        if let jpeg = thumbImg.jpegData(compressionQuality: 0.72) {
-          try? jpeg.write(to: thumbFile, options: .atomic)
-          thumbPath = thumbFile.path
+    // M10a 多图串行加载与离线 OCR
+    let group = DispatchGroup()
+    let itemsLock = NSLock()
+    var loadedImages: [(Int, UIImage)] = []
+    for (idx, res) in results.enumerated() {
+      let provider = res.itemProvider
+      guard provider.canLoadObject(ofClass: UIImage.self) else { continue }
+      group.enter()
+      provider.loadObject(ofClass: UIImage.self) { object, _ in
+        if let img = object as? UIImage {
+          itemsLock.lock()
+          loadedImages.append((idx, img))
+          itemsLock.unlock()
         }
-        self.recognizeText(
-          cgImage: cgImage,
-          languages: languages,
-          thumbnailPath: thumbPath,
-          completion: callback
-        )
+        group.leave()
+      }
+    }
+    group.notify(queue: ocrQueue) { [weak self] in
+      guard let self = self else { return }
+      let sortedImages = loadedImages.sorted { $0.0 < $1.0 }
+      var outItems: [[String: Any]] = []
+      for (idx, img) in sortedImages {
+        autoreleasepool {
+          guard let cgImage = img.cgImage else { return }
+          let thumbPath = self.saveCompressedThumbnail(image: img, prefix: "multi_\(idx)")
+          let (text, lineCount, conf) = self.recognizeTextWithStatsSync(cgImage: cgImage, languages: languages)
+          outItems.append([
+            "text": text,
+            "lineCount": lineCount,
+            "confidence": conf,
+            "thumbnailPath": thumbPath,
+          ])
+        }
+      }
+      DispatchQueue.main.async {
+        callback(["cancelled": false, "items": outItems])
       }
     }
   }
 
-  private func recognizeText(
-    cgImage: CGImage,
-    languages: [String],
-    thumbnailPath: String = "",
-    completion: @escaping FlutterResult
-  ) {
-    let request = VNRecognizeTextRequest { req, error in
-      if let error = error {
-        DispatchQueue.main.async {
-          completion(
-            FlutterError(
-              code: "OCR_FAILED",
-              message: "离线 OCR 识别失败：\(error.localizedDescription)",
-              details: nil
-            )
-          )
-        }
-        return
-      }
+  private func saveCompressedThumbnail(image: UIImage, prefix: String) -> String {
+    let appSupportDir =
+      FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+      ?? URL(fileURLWithPath: NSTemporaryDirectory())
+    let thumbDir = appSupportDir.appendingPathComponent("shot_thumbs", isDirectory: true)
+    try? FileManager.default.createDirectory(at: thumbDir, withIntermediateDirectories: true)
+    let thumbFile = thumbDir.appendingPathComponent(
+      "\(prefix)_\(Int(Date().timeIntervalSince1970 * 1000)).jpg"
+    )
+    let thumbImg = scaledThumbnail(image: image, maxDimension: 360)
+    if let jpeg = thumbImg.jpegData(compressionQuality: 0.72) {
+      try? jpeg.write(to: thumbFile, options: .atomic)
+      return thumbFile.path
+    }
+    return ""
+  }
 
+  /// M10a：统一版面同行重建与 UI 噪声清洗（过滤顶部/底部状态栏、合并同行左右对齐文本、清洗孤立导航符号）。
+  private func recognizeTextWithStatsSync(
+    cgImage: CGImage,
+    languages: [String] = ["zh-Hans", "zh-Hant", "en-US"]
+  ) -> (text: String, lineCount: Int, confidence: Double) {
+    var outLines: [String] = []
+    var confidenceSum: Float = 0
+    var confidenceCount = 0
+
+    let request = VNRecognizeTextRequest { req, _ in
       let rawObservations = (req.results as? [VNRecognizedTextObservation]) ?? []
-      // 过滤 iPhone 截图最顶部状态栏（时间/信号/电量 y > 0.94）与底部指示条区域（y < 0.04），避免干扰日程提取
       let filtered = rawObservations.filter { obs in
         let midY = obs.boundingBox.origin.y + obs.boundingBox.size.height * 0.5
         return midY <= 0.94 && midY >= 0.04
       }
       let observations = filtered.isEmpty ? rawObservations : filtered
-      // 按屏幕坐标从上到下（y 降序）、同行从左到右（x 升序）排序
       let sorted = observations.sorted { lhs, rhs in
-        if abs(lhs.boundingBox.origin.y - rhs.boundingBox.origin.y) > 0.02 {
+        if abs(lhs.boundingBox.origin.y - rhs.boundingBox.origin.y) > 0.015 {
           return lhs.boundingBox.origin.y > rhs.boundingBox.origin.y
         }
         return lhs.boundingBox.origin.x < rhs.boundingBox.origin.x
       }
 
-      var lines: [String] = []
-      var confidenceSum: Float = 0
+      let noiseTokens: Set<String> = ["<", ">", "×", "•", "·", "←", "→", "|", "...", "…", "关闭", "分享"]
+      var rows: [(y: CGFloat, parts: [String])] = []
+
       for obs in sorted {
-        if let candidate = obs.topCandidates(1).first {
-          let trimmed = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
-          if !trimmed.isEmpty {
-            lines.append(trimmed)
-            confidenceSum += candidate.confidence
-          }
+        guard let candidate = obs.topCandidates(1).first else { continue }
+        let s = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.isEmpty || noiseTokens.contains(s) { continue }
+        // 过滤仅由标点或单个无意义符号组成的噪声
+        if s.count == 1 && !s.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) || ($0.value >= 0x4E00 && $0.value <= 0x9FFF) }) {
+          continue
         }
+        let y = obs.boundingBox.origin.y
+        if let lastIdx = rows.indices.last, abs(rows[lastIdx].y - y) < 0.015 {
+          rows[lastIdx].parts.append(s)
+        } else {
+          rows.append((y: y, parts: [s]))
+        }
+        confidenceSum += candidate.confidence
+        confidenceCount += 1
       }
 
-      let avgConfidence = lines.isEmpty ? 0.0 : Double(confidenceSum / Float(lines.count))
-      DispatchQueue.main.async {
-        completion([
-          "cancelled": false,
-          "text": lines.joined(separator: "\n"),
-          "lineCount": lines.count,
-          "confidence": avgConfidence,
-          "thumbnailPath": thumbnailPath,
-        ])
-      }
+      outLines = rows.map { $0.parts.joined(separator: " ") }.filter { !$0.isEmpty }
     }
+
     request.recognitionLevel = .accurate
-    request.recognitionLanguages = languages
     request.usesLanguageCorrection = true
-
+    request.recognitionLanguages = languages
     let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-    do {
-      try handler.perform([request])
-    } catch {
-      DispatchQueue.main.async {
-        completion(
-          FlutterError(
-            code: "OCR_FAILED",
-            message: "Vision 引擎执行异常：\(error.localizedDescription)",
-            details: nil
-          )
-        )
-      }
-    }
+    try? handler.perform([request])
+
+    let avgConfidence = confidenceCount == 0 ? 0.0 : Double(confidenceSum / Float(confidenceCount))
+    return (outLines.joined(separator: "\n"), outLines.count, avgConfidence)
   }
 
   /// M9b：离线批量读取系统截屏相册（仅在本地执行 Vision OCR 与缩略图缓存，原图不上传）。
@@ -716,7 +832,7 @@ final class NativeActionPlugin: NSObject, FlutterPlugin, FlutterStreamHandler, P
               return
             }
 
-            let ocrText = self.recognizeTextSync(cgImage: cgImage)
+            let ocrText = self.recognizeTextWithStatsSync(cgImage: cgImage).text
             let thumbFile = thumbDir.appendingPathComponent(
               "shot_\(asset.localIdentifier.replacingOccurrences(of: "/", with: "_")).jpg"
             )

@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/ledger_entry.dart';
+import '../models/local_model_info.dart';
 import '../models/reminder_item.dart';
 import '../models/shot_memory.dart';
 import '../providers/chat_provider.dart';
@@ -13,6 +14,7 @@ import '../providers/settings_provider.dart';
 import '../providers/shots_provider.dart';
 import '../services/receipt_ocr_parser.dart';
 import '../services/shot_classifier_service.dart';
+import '../services/ingest_analyzer_client.dart';
 import '../widgets/ledger_entry_editor_sheet.dart';
 
 /// M9b · Tab 2「截忆」页面（Google App 纯白风格，iOS 截屏相册离线同步 + 512 维语义秒搜 + 小票联动记账）。
@@ -30,6 +32,8 @@ class ShotsVaultPage extends ConsumerStatefulWidget {
 
 class _ShotsVaultPageState extends ConsumerState<ShotsVaultPage> {
   final TextEditingController _searchCtrl = TextEditingController();
+  bool _isSummarizing = false;
+  ShotsSummaryResult? _summaryResult;
 
   @override
   void dispose() {
@@ -188,7 +192,31 @@ class _ShotsVaultPageState extends ConsumerState<ShotsVaultPage> {
     );
   }
 
-  void _showShotDetail(ShotMemory shot) {
+  Future<void> _summarizeCurrentShots(List<ShotMemory> items) async {
+    if (_isSummarizing || items.isEmpty) return;
+    setState(() => _isSummarizing = true);
+    try {
+      final mode = ref.read(settingsProvider).inferenceMode;
+      final res = await ref.read(ingestAnalyzerClientProvider).summarizeShots(
+            query: _searchCtrl.text.trim(),
+            shots: items,
+            forceLocalOnly: mode == InferenceMode.localOnly,
+          );
+      if (mounted) {
+        setState(() => _summaryResult = res);
+      }
+    } catch (err) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('归纳失败：$err')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isSummarizing = false);
+    }
+  }
+
+  Future<void> _showShotDetail(ShotMemory shot) async {
     final scheme = Theme.of(context).colorScheme;
     showModalBottomSheet<void>(
       context: context,
@@ -429,7 +457,7 @@ class _ShotsVaultPageState extends ConsumerState<ShotsVaultPage> {
                     ],
                   ),
                 ),
-                if (pendingReceiptCount > 0 || pendingReminderCount > 0) ...[
+                if (items.isNotEmpty) ...[
                   const SizedBox(height: 10),
                   Container(
                     key: const Key('shots_insights_banner'),
@@ -459,6 +487,9 @@ class _ShotsVaultPageState extends ConsumerState<ShotsVaultPage> {
                                 '$pendingReceiptCount 笔小票待入账',
                               if (pendingReminderCount > 0)
                                 '$pendingReminderCount 条到期/订阅可设提醒',
+                              if (pendingReceiptCount == 0 &&
+                                  pendingReminderCount == 0)
+                                '已筛选 ${items.length} 条杂乱记忆',
                             ].join(' · '),
                             style: TextStyle(
                               fontSize: 12,
@@ -467,6 +498,67 @@ class _ShotsVaultPageState extends ConsumerState<ShotsVaultPage> {
                             ),
                           ),
                         ),
+                        TextButton(
+                          key: const Key('shots_ai_summarize_btn'),
+                          onPressed: _isSummarizing
+                              ? null
+                              : () => _summarizeCurrentShots(items),
+                          style: TextButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                          ),
+                          child: Text(_isSummarizing ? '归纳中...' : 'AI 归纳'),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+                if (_summaryResult != null) ...[
+                  const SizedBox(height: 8),
+                  Container(
+                    key: const Key('shots_summary_card'),
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: scheme.surfaceContainerLow,
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: scheme.outlineVariant),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            const Expanded(
+                              child: Text(
+                                '跨截图 AI 归纳结论',
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ),
+                            IconButton(
+                              visualDensity: VisualDensity.compact,
+                              icon: const Icon(Icons.close_rounded, size: 16),
+                              onPressed: () =>
+                                  setState(() => _summaryResult = null),
+                            ),
+                          ],
+                        ),
+                        Text(
+                          _summaryResult!.answer,
+                          style: const TextStyle(fontSize: 12.5, height: 1.45),
+                        ),
+                        for (final h in _summaryResult!.highlights) ...[
+                          const SizedBox(height: 4),
+                          Text(
+                            '• $h',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: scheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
                       ],
                     ),
                   ),

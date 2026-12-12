@@ -4,6 +4,7 @@ import '../services/ocr_schedule_parser.dart';
 import 'chat_event.dart';
 import 'private_note.dart';
 import 'routing_audit.dart';
+import 'unified_action_draft.dart';
 
 enum ChatRole { user, assistant }
 
@@ -88,6 +89,8 @@ class ChatMessage {
     this.planGoal,
     this.planSteps = const [],
     this.routingAudit,
+    this.unifiedDraftBundle,
+    this.imagePaths = const [],
   });
 
   final String id;
@@ -135,6 +138,12 @@ class ChatMessage {
   /// M8a：端云智能路由与隐私拦截审计快照。
   final RoutingAuditRecord? routingAudit;
 
+  /// M10b：多模态/多图关联分析四合一可编辑行动草稿包。
+  final IngestAnalysisBundle? unifiedDraftBundle;
+
+  /// M10：用户发送的单张/多张本地图片缩略图路径（展示在对话气泡内，原图不出端）。
+  final List<String> imagePaths;
+
   ChatMessage copyWith({
     String? text,
     List<ToolCallRecord>? toolCalls,
@@ -156,6 +165,8 @@ class ChatMessage {
     String? planGoal,
     List<AgentPlanStep>? planSteps,
     RoutingAuditRecord? routingAudit,
+    IngestAnalysisBundle? unifiedDraftBundle,
+    List<String>? imagePaths,
   }) {
     return ChatMessage(
       id: id,
@@ -180,6 +191,8 @@ class ChatMessage {
       planGoal: planGoal ?? this.planGoal,
       planSteps: planSteps ?? this.planSteps,
       routingAudit: routingAudit ?? this.routingAudit,
+      unifiedDraftBundle: unifiedDraftBundle ?? this.unifiedDraftBundle,
+      imagePaths: imagePaths ?? this.imagePaths,
     );
   }
 }
