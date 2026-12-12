@@ -3,12 +3,15 @@ import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:pocket_pilot/models/chat_event.dart';
 import 'package:pocket_pilot/pages/home_chat_page.dart';
 import 'package:pocket_pilot/providers/calendar_provider.dart';
+import 'package:pocket_pilot/providers/chat_provider.dart';
 import 'package:pocket_pilot/providers/memory_provider.dart';
 import 'package:pocket_pilot/providers/notes_provider.dart';
 import 'package:pocket_pilot/providers/speech_provider.dart';
 import 'package:pocket_pilot/services/calendar_repository.dart';
+import 'package:pocket_pilot/services/chat_engine.dart';
 import 'package:pocket_pilot/services/speech_repository.dart';
 import 'package:pocket_pilot/storage/local_memory_store.dart';
 import 'package:pocket_pilot/storage/local_notes_store.dart';
@@ -80,6 +83,34 @@ class _TestSpeechRepository implements SpeechRepository {
   }
 }
 
+class _InstantChatEngine implements ChatEngine {
+  final List<String> sentMessages = [];
+
+  @override
+  ChatStreamHandle sendMessage({
+    required String userId,
+    required String threadId,
+    required String message,
+    List<String> memoryContext = const [],
+  }) {
+    sentMessages.add(message);
+    return ChatStreamHandle(
+      stream: Stream<SseEvent>.fromIterable([
+        const DeltaEvent(eventId: 1, runId: 'r1', text: '收到'),
+        const DoneEvent(
+          eventId: 2,
+          runId: 'r1',
+          source: 'cloud',
+          latencyMs: 10,
+          promptTokens: 3,
+          completionTokens: 2,
+        ),
+      ]),
+      cancel: () async {},
+    );
+  }
+}
+
 void main() {
   setUp(() {
     SharedPreferences.setMockInitialValues({});
@@ -115,17 +146,19 @@ void main() {
       expect(container.read(speechProvider).partialText, isEmpty);
     });
 
-    testWidgets('HomeChatPage 语音流式转写自动回填输入框，拒权时展示系统设置引导', (
+    testWidgets('HomeChatPage 语音流式转写确认后直接发送，拒权时展示系统设置引导', (
       tester,
     ) async {
       final repo = _TestSpeechRepository(
         permission: SpeechPermissionStatus.granted,
       );
+      final fakeChatEngine = _InstantChatEngine();
 
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
             speechRepositoryProvider.overrideWithValue(repo),
+            chatEngineProvider.overrideWithValue(fakeChatEngine),
             calendarRepositoryProvider.overrideWithValue(
               InMemoryCalendarRepository(),
             ),
@@ -148,12 +181,13 @@ void main() {
       await tester.pump();
       expect(find.textContaining('明早九点提醒我带体检报告'), findsWidgets);
 
-      // 推送 final 结果 -> 自动写入 TextField
+      // 推送 final 结果 -> 直接发送消息并清空输入框
       repo.controller.add(const SpeechEvent.finalResult('明早九点提醒我带体检报告'));
-      await tester.pump();
+      await tester.pumpAndSettle();
 
+      expect(fakeChatEngine.sentMessages, ['明早九点提醒我带体检报告']);
       final textField = tester.widget<TextField>(find.byType(TextField).first);
-      expect(textField.controller?.text, contains('明早九点提醒我带体检报告'));
+      expect(textField.controller?.text, isEmpty);
 
       // 切换为拒权并再次点击语音按钮 -> 出现去系统设置引导，不崩溃
       repo.permission = SpeechPermissionStatus.denied;

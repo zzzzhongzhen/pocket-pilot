@@ -4,12 +4,15 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/ledger_entry.dart';
+import '../models/reminder_item.dart';
 import '../models/shot_memory.dart';
 import '../providers/chat_provider.dart';
 import '../providers/ledger_provider.dart';
+import '../providers/reminder_provider.dart';
 import '../providers/settings_provider.dart';
 import '../providers/shots_provider.dart';
 import '../services/receipt_ocr_parser.dart';
+import '../services/shot_classifier_service.dart';
 import '../widgets/ledger_entry_editor_sheet.dart';
 
 /// M9b · Tab 2「截忆」页面（Google App 纯白风格，iOS 截屏相册离线同步 + 512 维语义秒搜 + 小票联动记账）。
@@ -127,6 +130,64 @@ class _ShotsVaultPageState extends ConsumerState<ShotsVaultPage> {
     }
   }
 
+  Future<void> _createReminderFromShot(ShotMemory shot) async {
+    try {
+      final created = await ref.read(reminderProvider.notifier).createReminder(
+            ReminderDraft(
+              title: shot.summary,
+              dueDate: DateTime.now().add(const Duration(days: 1)),
+              notes: shot.ocrText,
+            ),
+            idempotencyKey:
+                'shot-${shot.id ?? shot.capturedAt.millisecondsSinceEpoch}',
+          );
+      if (!mounted) return;
+      if (created == null) {
+        final msg =
+            ref.read(reminderProvider).errorMessage ?? '请先授权系统提醒事项权限';
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+        return;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('已加入系统提醒事项：${created.title}')),
+      );
+    } catch (err) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('创建提醒失败：$err')),
+      );
+    }
+  }
+
+  void _previewFullThumbnail(ShotMemory shot) {
+    if (shot.imagePath.isEmpty || !File(shot.imagePath).existsSync()) return;
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => Dialog(
+        backgroundColor: Colors.black,
+        insetPadding: const EdgeInsets.all(16),
+        child: Stack(
+          children: [
+            InteractiveViewer(
+              child: Image.file(
+                File(shot.imagePath),
+                fit: BoxFit.contain,
+              ),
+            ),
+            Positioned(
+              top: 8,
+              right: 8,
+              child: IconButton(
+                onPressed: () => Navigator.of(ctx).pop(),
+                icon: const Icon(Icons.close_rounded, color: Colors.white),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   void _showShotDetail(ShotMemory shot) {
     final scheme = Theme.of(context).colorScheme;
     showModalBottomSheet<void>(
@@ -239,6 +300,20 @@ class _ShotsVaultPageState extends ConsumerState<ShotsVaultPage> {
     final state = ref.watch(shotsProvider);
     final scheme = Theme.of(context).colorScheme;
     final items = state.displayedShots;
+    final pendingReceiptCount = state.shots
+        .where(
+          (s) =>
+              ShotClassifierService.detectQuickAction(s) ==
+              ShotQuickAction.bookReceipt,
+        )
+        .length;
+    final pendingReminderCount = state.shots
+        .where(
+          (s) =>
+              ShotClassifierService.detectQuickAction(s) ==
+              ShotQuickAction.createReminder,
+        )
+        .length;
 
     return Scaffold(
       backgroundColor: scheme.surface,
@@ -354,6 +429,48 @@ class _ShotsVaultPageState extends ConsumerState<ShotsVaultPage> {
                     ],
                   ),
                 ),
+                if (pendingReceiptCount > 0 || pendingReminderCount > 0) ...[
+                  const SizedBox(height: 10),
+                  Container(
+                    key: const Key('shots_insights_banner'),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
+                    ),
+                    decoration: BoxDecoration(
+                      color: scheme.primaryContainer.withValues(alpha: 0.35),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                        color: scheme.primary.withValues(alpha: 0.25),
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.auto_awesome_outlined,
+                          size: 16,
+                          color: scheme.primary,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            [
+                              if (pendingReceiptCount > 0)
+                                '$pendingReceiptCount 笔小票待入账',
+                              if (pendingReminderCount > 0)
+                                '$pendingReminderCount 条到期/订阅可设提醒',
+                            ].join(' · '),
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: scheme.onSurface,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
               ],
             ),
           ),
@@ -400,7 +517,12 @@ class _ShotsVaultPageState extends ConsumerState<ShotsVaultPage> {
                       return _ShotMemoryCard(
                         shot: shot,
                         onTap: () => _showShotDetail(shot),
+                        onTapThumb: () => _previewFullThumbnail(shot),
                         onBookReceipt: () => _promptBookReceiptShot(shot),
+                        onCreateReminder: () => _createReminderFromShot(shot),
+                        onAskAssistant: widget.onAskAssistantWithShot == null
+                            ? null
+                            : () => widget.onAskAssistantWithShot!(shot),
                         onDelete: shot.id == null
                             ? null
                             : () => ref
@@ -420,13 +542,19 @@ class _ShotMemoryCard extends StatelessWidget {
   const _ShotMemoryCard({
     required this.shot,
     required this.onTap,
+    required this.onTapThumb,
     required this.onBookReceipt,
+    required this.onCreateReminder,
+    this.onAskAssistant,
     this.onDelete,
   });
 
   final ShotMemory shot;
   final VoidCallback onTap;
+  final VoidCallback onTapThumb;
   final VoidCallback onBookReceipt;
+  final VoidCallback onCreateReminder;
+  final VoidCallback? onAskAssistant;
   final VoidCallback? onDelete;
 
   @override
@@ -434,6 +562,7 @@ class _ShotMemoryCard extends StatelessWidget {
     final scheme = Theme.of(context).colorScheme;
     final hasThumb =
         shot.imagePath.isNotEmpty && File(shot.imagePath).existsSync();
+    final quickAction = ShotClassifierService.detectQuickAction(shot);
 
     return InkWell(
       onTap: onTap,
@@ -448,30 +577,33 @@ class _ShotMemoryCard extends StatelessWidget {
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            ClipRRect(
-              borderRadius: BorderRadius.circular(10),
-              child: hasThumb
-                  ? Image.file(
-                      File(shot.imagePath),
-                      width: 54,
-                      height: 68,
-                      fit: BoxFit.cover,
-                    )
-                  : Container(
-                      width: 54,
-                      height: 68,
-                      color: scheme.surfaceContainerLow,
-                      child: Icon(
-                        switch (shot.category) {
-                          ShotCategory.receipt => Icons.receipt_long_outlined,
-                          ShotCategory.guide => Icons.explore_outlined,
-                          ShotCategory.voucher => Icons.badge_outlined,
-                          ShotCategory.chatNote => Icons.forum_outlined,
-                          ShotCategory.other => Icons.image_outlined,
-                        },
-                        color: scheme.primary,
+            GestureDetector(
+              onTap: hasThumb ? onTapThumb : onTap,
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(10),
+                child: hasThumb
+                    ? Image.file(
+                        File(shot.imagePath),
+                        width: 54,
+                        height: 68,
+                        fit: BoxFit.cover,
+                      )
+                    : Container(
+                        width: 54,
+                        height: 68,
+                        color: scheme.surfaceContainerLow,
+                        child: Icon(
+                          switch (shot.category) {
+                            ShotCategory.receipt => Icons.receipt_long_outlined,
+                            ShotCategory.guide => Icons.explore_outlined,
+                            ShotCategory.voucher => Icons.badge_outlined,
+                            ShotCategory.chatNote => Icons.forum_outlined,
+                            ShotCategory.other => Icons.image_outlined,
+                          },
+                          color: scheme.primary,
+                        ),
                       ),
-                    ),
+              ),
             ),
             const SizedBox(width: 12),
             Expanded(
@@ -551,25 +683,81 @@ class _ShotMemoryCard extends StatelessWidget {
                       height: 1.35,
                     ),
                   ),
-                  if (shot.category == ShotCategory.receipt &&
-                      shot.linkedLedgerId == null) ...[
-                    const SizedBox(height: 8),
-                    Align(
-                      alignment: Alignment.centerLeft,
-                      child: OutlinedButton.icon(
-                        onPressed: onBookReceipt,
-                        style: OutlinedButton.styleFrom(
-                          visualDensity: VisualDensity.compact,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 4,
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 4,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      if (quickAction == ShotQuickAction.bookReceipt)
+                        OutlinedButton.icon(
+                          onPressed: onBookReceipt,
+                          style: OutlinedButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 4,
+                            ),
+                          ),
+                          icon: const Icon(Icons.edit_note_rounded, size: 16),
+                          label: const Text(
+                            '一键入账',
+                            style: TextStyle(fontSize: 12),
+                          ),
+                        )
+                      else if (quickAction == ShotQuickAction.createReminder)
+                        OutlinedButton.icon(
+                          onPressed: onCreateReminder,
+                          style: OutlinedButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 4,
+                            ),
+                          ),
+                          icon: const Icon(
+                            Icons.notifications_active_outlined,
+                            size: 16,
+                          ),
+                          label: const Text(
+                            '设为提醒',
+                            style: TextStyle(fontSize: 12),
+                          ),
+                        )
+                      else if (onAskAssistant != null)
+                        OutlinedButton.icon(
+                          onPressed: onAskAssistant,
+                          style: OutlinedButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 4,
+                            ),
+                          ),
+                          icon: const Icon(
+                            Icons.chat_bubble_outline_rounded,
+                            size: 15,
+                          ),
+                          label: const Text(
+                            '问助手',
+                            style: TextStyle(fontSize: 12),
                           ),
                         ),
-                        icon: const Icon(Icons.edit_note_rounded, size: 16),
-                        label: const Text('一键入账', style: TextStyle(fontSize: 12)),
-                      ),
-                    ),
-                  ],
+                      if (quickAction != ShotQuickAction.askAssistant &&
+                          onAskAssistant != null)
+                        TextButton(
+                          onPressed: onAskAssistant,
+                          style: TextButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                          ),
+                          child: const Text(
+                            '问助手',
+                            style: TextStyle(fontSize: 12),
+                          ),
+                        ),
+                    ],
+                  ),
                 ],
               ),
             ),

@@ -103,6 +103,242 @@ class ReceiptOcrParser {
     return hasAmount && hits >= 1;
   }
 
+  /// M9d · 识别微信/支付宝账单列表长截图，拆解出多笔交易；若仅单笔则平滑回落为 `parse()`。
+  Future<List<ReceiptParseResult>> parseBatch(
+    String ocrText, {
+    DateTime? now,
+  }) async {
+    final refNow = now ?? DateTime.now();
+    final lines = ocrText
+        .split('\n')
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
+    if (lines.isEmpty) return const [];
+
+    final multiItems = _extractBillListItems(lines, refNow);
+    if (multiItems.length >= 2) {
+      return multiItems;
+    }
+
+    final single = await parse(ocrText, now: refNow);
+    return [single];
+  }
+
+  /// M9d · 自然语言单句记账解析（如 `"今天花了20块钱买菜"` / `"昨晚打车35.5"` / `"收到报销500"`）。
+  /// 命中问答、预算规划或无明确金额时返回 null，避免误拦截正常对话。
+  ReceiptParseResult? tryParseNaturalLedger(String rawText, {DateTime? now}) {
+    final text = rawText.trim();
+    if (text.isEmpty || text.length > 80) return null;
+
+    if (RegExp(
+      r'[？?]|多少|几块|吗$|呢$|规划|方案|建议|攻略|预算|对比|分析|怎么|为什么|能否|可不可以|买不买',
+    ).hasMatch(text)) {
+      return null;
+    }
+
+    final isIncome = RegExp(
+      r'收入|赚了|收到|到账|发工资|工资|报销|退款|进账',
+    ).hasMatch(text);
+    final isExpense = RegExp(
+      r'花了|花掉|消费|买了|买菜|付了|支付|支出|充了|充值|请客|打车|外卖|记一笔|记账|开销|花去|花费',
+    ).hasMatch(text);
+    if (!isIncome && !isExpense) return null;
+
+    final amountMatch = RegExp(
+      r'(?:[¥￥]\s*(\d{1,6}(?:\.\d{1,2})?)|(\d{1,6}(?:\.\d{1,2})?)\s*(?:块钱|元|块|rmb|RMB)?)',
+    ).firstMatch(text);
+    if (amountMatch == null) return null;
+
+    final rawNum = amountMatch.group(1) ?? amountMatch.group(2) ?? '';
+    final amount = double.tryParse(rawNum) ?? 0.0;
+    if (amount <= 0 || amount >= 1000000) return null;
+
+    final refNow = now ?? DateTime.now();
+    var occurredAt = _extractDateTime(text, refNow);
+    if (text.contains('昨天')) {
+      occurredAt = refNow.subtract(const Duration(days: 1));
+    } else if (text.contains('前天')) {
+      occurredAt = refNow.subtract(const Duration(days: 2));
+    }
+
+    final type = isIncome && !isExpense
+        ? LedgerEntryType.income
+        : LedgerEntryType.expense;
+
+    var cleaned = text
+        .replaceAll(
+          RegExp(r'^(?:帮我|请)?(?:记一笔账?|记账|记录一下|记一下)?'),
+          '',
+        )
+        .replaceAll(
+          RegExp(r'今天|昨天|前天|早上|上午|中午|下午|晚上|昨晚|刚才'),
+          '',
+        )
+        .replaceAll(
+          RegExp(r'[¥￥]?\s*\d{1,6}(?:\.\d{1,2})?\s*(?:块钱|元|块|rmb|RMB)?'),
+          ' ',
+        )
+        .replaceAll(
+          RegExp(r'花了|花掉了?|消费了?|支付了?|付了|支出|花去|花费|买了|收到|到账|记一笔|了'),
+          ' ',
+        )
+        .replaceAll(RegExp(r'[，,。.!！\s]+'), ' ')
+        .trim();
+
+    if (cleaned.isEmpty) {
+      if (text.contains('买菜')) {
+        cleaned = '买菜';
+      } else if (text.contains('打车')) {
+        cleaned = '打车';
+      } else if (text.contains('工资')) {
+        cleaned = '工资';
+      } else if (text.contains('报销')) {
+        cleaned = '报销';
+      } else {
+        cleaned = type == LedgerEntryType.income ? '日常收入' : '日常消费';
+      }
+    }
+
+    final category = _classifyCategory(text, cleaned, type);
+    return ReceiptParseResult(
+      type: type,
+      amount: amount,
+      merchant: cleaned,
+      category: category,
+      occurredAt: occurredAt,
+      note: text,
+      confidence: 0.92,
+      isReceiptLike: true,
+    );
+  }
+
+  List<ReceiptParseResult> _extractBillListItems(
+    List<String> lines,
+    DateTime refNow,
+  ) {
+    final skipSummaryOrHeader = RegExp(
+      r'^(?:账单|全部账单|月账单|筛选|全部交易类型|收支分析|统计|更多)$|总支出|总收入|月支出|月收入|共\s*\d+\s*笔',
+    );
+    final lineAmountRegex = RegExp(
+      r'(?<!\d)([+-])\s*[¥￥]?\s*(\d{1,6}(?:\.\d{1,2})?)(?!\d|:)|[¥￥]\s*(\d{1,6}(?:\.\d{1,2})?)|^\s*(\d{1,6}\.\d{2})\s*$',
+    );
+    final timeLineRegex = RegExp(
+      r'(?:20\d{2}[-/.年]\d{1,2}[-/.月]\d{1,2})|(?:\d{1,2}[-/月]\d{1,2}日?\s+\d{1,2}:\d{2})|(?:今天|昨天|前天)\s*\d{1,2}:\d{2}',
+    );
+
+    final results = <ReceiptParseResult>[];
+    final usedLineIndices = <int>{};
+
+    for (var i = 0; i < lines.length; i++) {
+      final line = lines[i];
+      if (skipSummaryOrHeader.hasMatch(line)) continue;
+      if (timeLineRegex.hasMatch(line) &&
+          !RegExp(r'[¥￥]|\.\d{2}').hasMatch(line)) {
+        continue;
+      }
+
+      final amtMatch = lineAmountRegex.firstMatch(line);
+      if (amtMatch == null) continue;
+
+      final sign = amtMatch.group(1);
+      final numStr =
+          amtMatch.group(2) ?? amtMatch.group(3) ?? amtMatch.group(4) ?? '';
+      final amount = double.tryParse(numStr) ?? 0.0;
+      if (amount <= 0) continue;
+
+      // 收集本条交易上下文（当前行去金额 + 向上最多 2 行未消费非金额文本 + 向下 1 行时间）
+      final contextLines = <String>[];
+      final inlineTitle = line.replaceFirst(amtMatch.group(0)!, '').trim();
+      if (inlineTitle.isNotEmpty && !timeLineRegex.hasMatch(inlineTitle)) {
+        contextLines.add(inlineTitle);
+      }
+
+      for (var back = 1; back <= 2; back++) {
+        final idx = i - back;
+        if (idx < 0 || usedLineIndices.contains(idx)) break;
+        final prev = lines[idx];
+        if (skipSummaryOrHeader.hasMatch(prev) ||
+            lineAmountRegex.hasMatch(prev)) {
+          break;
+        }
+        if (!timeLineRegex.hasMatch(prev)) {
+          contextLines.insert(0, prev);
+          usedLineIndices.add(idx);
+        } else {
+          contextLines.add(prev);
+          usedLineIndices.add(idx);
+        }
+      }
+
+      var blockText = '$line\n${contextLines.join('\n')}';
+      if (i + 1 < lines.length &&
+          !usedLineIndices.contains(i + 1) &&
+          timeLineRegex.hasMatch(lines[i + 1])) {
+        blockText = '$blockText\n${lines[i + 1]}';
+        usedLineIndices.add(i + 1);
+      }
+      usedLineIndices.add(i);
+
+      final isIncome =
+          sign == '+' ||
+          _detectType(blockText) == LedgerEntryType.income;
+      final type = isIncome ? LedgerEntryType.income : LedgerEntryType.expense;
+      final merchant = contextLines
+          .where((l) => !timeLineRegex.hasMatch(l) && l.length >= 2)
+          .firstWhere(
+            (_) => true,
+            orElse: () => _extractMerchant(lines, blockText),
+          );
+      final occurredAt = _extractBillItemTime(blockText, refNow);
+      final category = _classifyCategory(blockText, merchant, type);
+
+      results.add(
+        ReceiptParseResult(
+          type: type,
+          amount: amount,
+          merchant: merchant,
+          category: category,
+          occurredAt: occurredAt,
+          note: contextLines.take(2).join(' · '),
+          confidence: 0.85,
+          isReceiptLike: true,
+        ),
+      );
+    }
+    return results;
+  }
+
+  DateTime _extractBillItemTime(String text, DateTime fallback) {
+    if (text.contains('昨天')) {
+      final t = RegExp(r'(\d{1,2}):(\d{2})').firstMatch(text);
+      final d = fallback.subtract(const Duration(days: 1));
+      if (t != null) {
+        return DateTime(
+          d.year,
+          d.month,
+          d.day,
+          int.tryParse(t.group(1)!) ?? d.hour,
+          int.tryParse(t.group(2)!) ?? d.minute,
+        );
+      }
+      return d;
+    }
+    if (text.contains('今天')) {
+      final t = RegExp(r'(\d{1,2}):(\d{2})').firstMatch(text);
+      if (t != null) {
+        return DateTime(
+          fallback.year,
+          fallback.month,
+          fallback.day,
+          int.tryParse(t.group(1)!) ?? fallback.hour,
+          int.tryParse(t.group(2)!) ?? fallback.minute,
+        );
+      }
+    }
+    return _extractDateTime(text, fallback);
+  }
+
   /// 从 OCR 文本提取可编辑记账草稿；规则未覆盖且本地模型已就绪时用端侧 LLM 兜底。
   Future<ReceiptParseResult> parse(String ocrText, {DateTime? now}) async {
     final refNow = now ?? DateTime.now();
@@ -267,6 +503,15 @@ class ReceiptOcrParser {
       '便利店',
       '全家',
       '罗森',
+      '买菜',
+      '菜市场',
+      '生鲜',
+      '水果',
+      '早餐',
+      '午餐',
+      '晚餐',
+      '夜宵',
+      '小吃',
     ])) {
       return '餐饮';
     }

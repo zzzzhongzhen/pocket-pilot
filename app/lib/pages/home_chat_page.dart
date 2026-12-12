@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -17,6 +18,7 @@ import '../services/deep_link_service.dart';
 import '../services/demo_scenario_seeder.dart';
 import '../services/message_display_sanitizer.dart';
 import '../services/morning_brief_analyzer.dart';
+import '../services/ocr_repository.dart';
 import '../services/ocr_schedule_parser.dart';
 import '../widgets/budget_action_plan_card.dart';
 import '../widgets/markdown_message_text.dart';
@@ -46,6 +48,8 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage>
   final Set<int> _dismissedClipboardHashes = <int>{};
   StreamSubscription<DeepLinkAction>? _deepLinkSub;
   ClipboardIntentSuggestion? _clipboardSuggestion;
+  OcrResult? _pendingOcrAttachment;
+  bool _isPickingImage = false;
 
   @override
   void initState() {
@@ -256,11 +260,39 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage>
     });
   }
 
+  Future<void> _pickImageToComposer() async {
+    if (_isPickingImage || ref.read(chatProvider).isBusy) return;
+    setState(() => _isPickingImage = true);
+    try {
+      final ocr = await ref.read(ocrRepositoryProvider).pickAndRecognizeText();
+      if (!mounted || ocr.cancelled) return;
+      setState(() => _pendingOcrAttachment = ocr);
+      _inputFocusNode.requestFocus();
+    } catch (err) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('图片读取失败：$err')),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _isPickingImage = false);
+      }
+    }
+  }
+
   Future<void> _onSend() async {
     final text = _textController.text.trim();
-    if (text.isEmpty) return;
+    final attachment = _pendingOcrAttachment;
+    if (text.isEmpty && attachment == null) return;
     _textController.clear();
-    await ref.read(chatProvider.notifier).sendMessage(text);
+    if (attachment != null) {
+      setState(() => _pendingOcrAttachment = null);
+      await ref
+          .read(chatProvider.notifier)
+          .sendScreenshotAttachment(ocr: attachment, userPrompt: text);
+    } else {
+      await ref.read(chatProvider.notifier).sendMessage(text);
+    }
     _scrollToBottom();
   }
 
@@ -283,10 +315,22 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage>
           if (spoken.isNotEmpty) {
             final current = _textController.text.trim();
             final merged = current.isEmpty ? spoken : '$current $spoken';
-            _textController.value = TextEditingValue(
-              text: merged,
-              selection: TextSelection.collapsed(offset: merged.length),
-            );
+            _textController.clear();
+            final attachment = _pendingOcrAttachment;
+            if (attachment != null) {
+              setState(() => _pendingOcrAttachment = null);
+              unawaited(
+                ref
+                    .read(chatProvider.notifier)
+                    .sendScreenshotAttachment(
+                      ocr: attachment,
+                      userPrompt: merged,
+                    ),
+              );
+            } else {
+              unawaited(ref.read(chatProvider.notifier).sendMessage(merged));
+            }
+            _scrollToBottom();
           }
         }
       },
@@ -566,6 +610,11 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage>
                     ref.read(speechProvider.notifier).openSystemSettings(),
                 onDismiss: () => ref.read(speechProvider.notifier).clearError(),
               ),
+            if (_pendingOcrAttachment != null)
+              _ComposerAttachmentPreview(
+                attachment: _pendingOcrAttachment!,
+                onRemove: () => setState(() => _pendingOcrAttachment = null),
+              ),
             Padding(
               padding: const EdgeInsets.fromLTRB(12, 6, 12, 10),
               child: Container(
@@ -584,17 +633,22 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage>
                   crossAxisAlignment: CrossAxisAlignment.end,
                   children: [
                     IconButton(
+                      key: const Key('composer_pick_image_btn'),
                       tooltip: '离线截图识别',
                       visualDensity: VisualDensity.compact,
-                      icon: Icon(
-                        Icons.image_outlined,
-                        color: theme.colorScheme.onSurfaceVariant,
-                      ),
-                      onPressed: chatState.isBusy
+                      icon: _isPickingImage
+                          ? const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : Icon(
+                              Icons.image_outlined,
+                              color: theme.colorScheme.onSurfaceVariant,
+                            ),
+                      onPressed: (chatState.isBusy || _isPickingImage)
                           ? null
-                          : () => ref
-                                .read(chatProvider.notifier)
-                                .importScreenshotForOcr(),
+                          : _pickImageToComposer,
                     ),
                     IconButton(
                       tooltip: speechState.isListening ? '停止听写' : '语音输入',
@@ -962,40 +1016,10 @@ class _MessageBubble extends StatelessWidget {
                   ],
                 ),
               ),
-            if (!isUser && message.recalledMemories.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.only(top: 8),
-                child: Wrap(
-                  spacing: 6,
-                  runSpacing: 4,
-                  children: [
-                    for (final mem in message.recalledMemories.take(2))
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 8,
-                          vertical: 3,
-                        ),
-                        decoration: BoxDecoration(
-                          color: colors.primaryContainer.withValues(alpha: 0.45),
-                          borderRadius: BorderRadius.circular(999),
-                        ),
-                        child: Text(
-                          '🧠 已结合记忆：${mem.length > 22 ? '${mem.substring(0, 22)}…' : mem}',
-                          style: TextStyle(
-                            fontSize: 11,
-                            color: colors.primary,
-                            fontWeight: FontWeight.w500,
-                          ),
-                        ),
-                      ),
-                  ],
-                ),
-              ),
             if (!isUser &&
                 (message.source != null ||
                     message.isStopped ||
                     message.routeReason != null ||
-                    message.recalledMemories.isNotEmpty ||
                     (!message.isStreaming && message.text.isNotEmpty)))
               Padding(
                 padding: const EdgeInsets.only(top: 8),
@@ -2315,6 +2339,102 @@ class _QuickActionCard extends StatelessWidget {
                   color: colors.onSurfaceVariant,
                   height: 1.35,
                 ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ComposerAttachmentPreview extends StatelessWidget {
+  const _ComposerAttachmentPreview({
+    required this.attachment,
+    required this.onRemove,
+  });
+
+  final OcrResult attachment;
+  final VoidCallback onRemove;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final hasThumb =
+        attachment.imagePath.isNotEmpty &&
+        File(attachment.imagePath).existsSync();
+    final previewLine = attachment.text.trim().isEmpty
+        ? '已附带截图（点击发送即可分析）'
+        : attachment.text.trim().replaceAll('\n', ' ');
+
+    return Padding(
+      key: const Key('composer_attachment_preview'),
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: Container(
+          padding: const EdgeInsets.fromLTRB(8, 6, 6, 6),
+          decoration: BoxDecoration(
+            color: scheme.surfaceContainerLow,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: scheme.outlineVariant),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ClipRRect(
+                borderRadius: BorderRadius.circular(8),
+                child: hasThumb
+                    ? Image.file(
+                        File(attachment.imagePath),
+                        width: 44,
+                        height: 44,
+                        fit: BoxFit.cover,
+                      )
+                    : Container(
+                        width: 44,
+                        height: 44,
+                        color: scheme.primaryContainer.withValues(alpha: 0.45),
+                        child: Icon(
+                          Icons.image_outlined,
+                          size: 20,
+                          color: scheme.primary,
+                        ),
+                      ),
+              ),
+              const SizedBox(width: 10),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 200),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Text(
+                      '待发送截图',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    Text(
+                      previewLine,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 4),
+              IconButton(
+                key: const Key('composer_attachment_remove_btn'),
+                tooltip: '移除截图',
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(Icons.close_rounded, size: 16),
+                onPressed: onRemove,
               ),
             ],
           ),

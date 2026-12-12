@@ -15,6 +15,7 @@ class RouteDecision {
     required this.confidence,
     required this.latencyUs,
     this.privacyLocked = false,
+    this.requiresRedaction = false,
     this.complexityScore = 0.0,
     this.ruleLayer = 'L1',
   });
@@ -24,12 +25,21 @@ class RouteDecision {
   final double confidence;
   final int latencyUs;
   final bool privacyLocked;
+  final bool requiresRedaction;
   final double complexityScore;
   final String ruleLayer;
 }
 
 class HybridRouter {
   const HybridRouter();
+
+  /// 绝对禁传隐私词：一旦命中，无论是否含规划词均 100% 强制锁死端侧。
+  static final RegExp _hardLockPrivacyPattern = RegExp(
+    r'身份证|护照|密码|社保卡|医保卡|医保|社保|体检报告|病历|诊断书|'
+    r'隐私|私密|保密|不要上传|别上传|别发云端|只在本地|仅存本地|保险箱|抽屉|验证码|'
+    r'门禁|门锁|WiFi密码|wifi密码|家庭住址|我家地址|体检结果|公积金|账号是|卡号是',
+    caseSensitive: false,
+  );
 
   /// 隐私敏感词正则：命中即硬锁端侧（全局单一权威隐私判别源，供 HybridRouter、MemoryExtractor 与 OCR 分流共享）。
   static final RegExp _privacyPattern = RegExp(
@@ -64,6 +74,28 @@ class HybridRouter {
         );
   }
 
+  /// M9e · “财务隐私 + 复杂规划”混合句上云前脱敏：隐藏卡号/账户与具体金额，仅保留安全预算区间。
+  static String redactFinancialPlanningQuery(String text) {
+    var out = maskPiiForCloud(text);
+    out = out.replaceAllMapped(
+      RegExp(r'(工资卡|银行卡|信用卡|储蓄卡|卡号|账户)\s*([A-Za-z0-9*xX]{2,20})?'),
+      (m) => '${m.group(1)}[已隐藏]',
+    );
+    out = out.replaceAllMapped(
+      RegExp(r'[¥￥]?\s*(\d{1,7}(?:\.\d{1,2})?)\s*(万(?:块钱|元)?|块钱|元|块)'),
+      (m) {
+        final raw = double.tryParse(m.group(1) ?? '') ?? 0.0;
+        final unit = m.group(2) ?? '';
+        final amount = unit.startsWith('万') ? raw * 10000 : raw;
+        if (amount < 1000) return '[小额预算区间]';
+        if (amount < 5000) return '[千元级预算区间]';
+        if (amount < 20000) return '[万元内预算区间]';
+        return '[高额预算区间]';
+      },
+    );
+    return out;
+  }
+
   /// 实时外部事实与联网工具触发词：需云端调用工具（时间、天气、外部查询）。
   static final RegExp _realtimeCloudPattern = RegExp(
     r'天气|气温|温度|下雨|带伞|刮风|风速|湿度|空气质量|穿什么|冷不冷|热不热|更冷|更热|几度|'
@@ -76,6 +108,7 @@ class HybridRouter {
     r'^(?:帮我)?(?:记一下|记下|记录|备忘|记住|提醒我带|你好|嗨|hi|hello|谢谢|早安|晚安)|'
     r'(?:记一下|记下|帮我记住)(?!.*(?:规划|方案|对比|天气|行程|预算))|'
     r'(?:花了多少|查截图|截忆|小票在哪|取件码|保修期)(?!.*(?:规划|方案|建议|攻略|预算))|'
+    r'(?:花了|消费|买了|付了|收到|报销)\d+|'
     r'我(?:住|不吃|忌口|喜欢|固定|习惯|过敏)',
     caseSensitive: false,
   );
@@ -83,7 +116,8 @@ class HybridRouter {
   /// 多步复杂规划 / 深度分析 / 消费出行预算规划词（L2 复杂度加分项）。
   static final RegExp _complexPlanningPattern = RegExp(
     r'规划|方案|行程|攻略|清单|对比|比较|优缺点|分析|推理|总结|写一份|帮我制定|'
-    r'设计|架构|步骤|预算|排期|省钱|平替|买不买|消费建议|出行建议|如果.*就|或者.*还是|顺便列|拆解',
+    r'设计|架构|步骤|预算|排期|省钱|平替|买不买|消费建议|出行建议|资金|财务|开销|理财|'
+    r'旅游|旅行|出差|游玩|建议|如果.*就|或者.*还是|顺便列|拆解',
     caseSensitive: false,
   );
 
@@ -96,8 +130,37 @@ class HybridRouter {
     final sw = Stopwatch()..start();
     final text = rawMessage.trim();
 
-    // ---- L1-1：隐私红线闸门（最高优先级，哪怕有网/没下模型也绝不泄露云端） ----
-    if (_privacyPattern.hasMatch(text)) {
+    // ---- L1-1：隐私红线闸门（绝对隐私 100% 锁死端侧；财务隐私+明确规划混合句在联网下脱敏上云） ----
+    if (_hardLockPrivacyPattern.hasMatch(text)) {
+      sw.stop();
+      return RouteDecision(
+        target: RouteTarget.local,
+        reason: '命中绝对隐私红线，强制本地处理不出端',
+        confidence: 0.99,
+        latencyUs: sw.elapsedMicroseconds,
+        privacyLocked: true,
+        ruleLayer: 'L1-privacy',
+      );
+    }
+
+    if (_privacyPattern.hasMatch(text) || _structuredPiiPattern.hasMatch(text)) {
+      final hasPlanningIntent = _complexPlanningPattern.hasMatch(text);
+      final isExplicitRecord = RegExp(
+        r'^(?:帮我)?(?:记一下|记下|记住|备忘)',
+      ).hasMatch(text);
+      if (!isOffline && hasPlanningIntent && !isExplicitRecord) {
+        sw.stop();
+        return RouteDecision(
+          target: RouteTarget.cloud,
+          reason: '识别到财务隐私+规划混合意图，已本地脱敏卡号与金额后路由云端',
+          confidence: 0.94,
+          latencyUs: sw.elapsedMicroseconds,
+          privacyLocked: false,
+          requiresRedaction: true,
+          complexityScore: 0.80,
+          ruleLayer: 'L1-redacted-cloud',
+        );
+      }
       sw.stop();
       return RouteDecision(
         target: RouteTarget.local,

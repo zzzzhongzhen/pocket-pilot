@@ -551,7 +551,26 @@ final class NativeActionPlugin: NSObject, FlutterPlugin, FlutterStreamHandler, P
       }
 
       self.ocrQueue.async {
-        self.recognizeText(cgImage: cgImage, languages: languages, completion: callback)
+        let thumbImg = self.scaledThumbnail(image: image, maxDimension: 360)
+        var thumbPath = ""
+        let appSupportDir =
+          FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+          ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        let thumbDir = appSupportDir.appendingPathComponent("shot_thumbs", isDirectory: true)
+        try? FileManager.default.createDirectory(at: thumbDir, withIntermediateDirectories: true)
+        let thumbFile = thumbDir.appendingPathComponent(
+          "pick_\(Int(Date().timeIntervalSince1970 * 1000)).jpg"
+        )
+        if let jpeg = thumbImg.jpegData(compressionQuality: 0.72) {
+          try? jpeg.write(to: thumbFile, options: .atomic)
+          thumbPath = thumbFile.path
+        }
+        self.recognizeText(
+          cgImage: cgImage,
+          languages: languages,
+          thumbnailPath: thumbPath,
+          completion: callback
+        )
       }
     }
   }
@@ -559,6 +578,7 @@ final class NativeActionPlugin: NSObject, FlutterPlugin, FlutterStreamHandler, P
   private func recognizeText(
     cgImage: CGImage,
     languages: [String],
+    thumbnailPath: String = "",
     completion: @escaping FlutterResult
   ) {
     let request = VNRecognizeTextRequest { req, error in
@@ -609,6 +629,7 @@ final class NativeActionPlugin: NSObject, FlutterPlugin, FlutterStreamHandler, P
           "text": lines.joined(separator: "\n"),
           "lineCount": lines.count,
           "confidence": avgConfidence,
+          "thumbnailPath": thumbnailPath,
         ])
       }
     }
@@ -673,41 +694,48 @@ final class NativeActionPlugin: NSObject, FlutterPlugin, FlutterStreamHandler, P
         reqOptions.isNetworkAccessAllowed = false
 
         var items: [[String: Any]] = []
-        let tempDir = URL(fileURLWithPath: NSTemporaryDirectory())
+        let appSupportDir =
+          FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+          ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        let thumbDir = appSupportDir.appendingPathComponent("shot_thumbs", isDirectory: true)
+        try? FileManager.default.createDirectory(at: thumbDir, withIntermediateDirectories: true)
 
         assets.enumerateObjects { asset, _, _ in
-          var extractedImage: UIImage?
-          let targetSize = CGSize(width: 1200, height: 2600)
-          imageManager.requestImage(
-            for: asset,
-            targetSize: targetSize,
-            contentMode: .aspectFit,
-            options: reqOptions
-          ) { img, _ in
-            extractedImage = img
-          }
-          guard let image = extractedImage, let cgImage = image.cgImage else {
-            return
-          }
+          autoreleasepool {
+            var extractedImage: UIImage?
+            let targetSize = CGSize(width: 1200, height: 2600)
+            imageManager.requestImage(
+              for: asset,
+              targetSize: targetSize,
+              contentMode: .aspectFit,
+              options: reqOptions
+            ) { img, _ in
+              extractedImage = img
+            }
+            guard let image = extractedImage, let cgImage = image.cgImage else {
+              return
+            }
 
-          let ocrText = self.recognizeTextSync(cgImage: cgImage)
-          let thumbFile = tempDir.appendingPathComponent(
-            "shot_\(asset.localIdentifier.replacingOccurrences(of: "/", with: "_")).jpg"
-          )
-          var thumbPath = ""
-          if let jpeg = image.jpegData(compressionQuality: 0.72) {
-            try? jpeg.write(to: thumbFile, options: .atomic)
-            thumbPath = thumbFile.path
+            let ocrText = self.recognizeTextSync(cgImage: cgImage)
+            let thumbFile = thumbDir.appendingPathComponent(
+              "shot_\(asset.localIdentifier.replacingOccurrences(of: "/", with: "_")).jpg"
+            )
+            var thumbPath = ""
+            let thumbImg = self.scaledThumbnail(image: image, maxDimension: 360)
+            if let jpeg = thumbImg.jpegData(compressionQuality: 0.72) {
+              try? jpeg.write(to: thumbFile, options: .atomic)
+              thumbPath = thumbFile.path
+            }
+            let capturedAtMs = Int((asset.creationDate ?? Date()).timeIntervalSince1970 * 1000.0)
+            items.append([
+              "assetId": asset.localIdentifier,
+              "capturedAtMs": capturedAtMs,
+              "thumbnailPath": thumbPath,
+              "ocrText": ocrText,
+              "width": asset.pixelWidth,
+              "height": asset.pixelHeight,
+            ])
           }
-          let capturedAtMs = Int((asset.creationDate ?? Date()).timeIntervalSince1970 * 1000.0)
-          items.append([
-            "assetId": asset.localIdentifier,
-            "capturedAtMs": capturedAtMs,
-            "thumbnailPath": thumbPath,
-            "ocrText": ocrText,
-            "width": asset.pixelWidth,
-            "height": asset.pixelHeight,
-          ])
         }
 
         DispatchQueue.main.async {
@@ -762,6 +790,20 @@ final class NativeActionPlugin: NSObject, FlutterPlugin, FlutterStreamHandler, P
     let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
     try? handler.perform([request])
     return recognizedLines.joined(separator: "\n")
+  }
+
+  private func scaledThumbnail(image: UIImage, maxDimension: CGFloat) -> UIImage {
+    let size = image.size
+    let maxSide = max(size.width, size.height)
+    guard maxSide > maxDimension, maxSide > 0 else {
+      return image
+    }
+    let scale = maxDimension / maxSide
+    let targetSize = CGSize(width: size.width * scale, height: size.height * scale)
+    let renderer = UIGraphicsImageRenderer(size: targetSize)
+    return renderer.image { _ in
+      image.draw(in: CGRect(origin: .zero, size: targetSize))
+    }
   }
 
   private func topViewController() -> UIViewController? {

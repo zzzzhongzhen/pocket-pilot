@@ -58,6 +58,7 @@ class _CapturingLocalBridge implements LocalLlmBridge {
     int topK = 40,
     double minP = 0.05,
     double repeatPenalty = 1.12,
+    String? grammar,
   }) async {
     lastPrompt = prompt;
     lastTemperature = temperature;

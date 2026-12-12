@@ -11,6 +11,7 @@ import 'chat_engine.dart';
 import 'hybrid_router.dart';
 import 'local_llm_bridge.dart';
 import 'offline_hybrid_rag.dart';
+import 'semantic_router.dart';
 
 /// M3/M5a · 端云智能协同代理引擎：实现同一套 [ChatEngine] 接口，对上层完全透明。
 /// 支持 `forceLocal: true` 让「仅本地隐私模式」也完整享有本地离线混合 RAG 与多轮上下文，且绝不触发云端。
@@ -27,7 +28,8 @@ class HybridRouterEngine implements ResumableChatEngine, ContextualChatEngine {
     this.bridge,
     this.embeddingModelResolver,
     this.forceLocal = false,
-  });
+    SemanticRouter? semanticRouter,
+  }) : _semanticRouter = semanticRouter ?? SemanticRouter();
 
   final HybridRouter router;
   final OfflineHybridRagService ragService;
@@ -40,6 +42,7 @@ class HybridRouterEngine implements ResumableChatEngine, ContextualChatEngine {
   final LocalLlmBridge? bridge;
   final LocalModelRecord? Function()? embeddingModelResolver;
   final bool forceLocal;
+  final SemanticRouter _semanticRouter;
 
   @override
   ChatStreamHandle sendMessage({
@@ -129,29 +132,12 @@ class HybridRouterEngine implements ResumableChatEngine, ContextualChatEngine {
 
     Future<void> run() async {
       final recalledSet = LinkedHashSet<String>.from(memoryContext);
+      var effectiveDecision = decision;
+      var effectiveUseLocal = useLocal;
       var blockedNotesCount = 0;
       var blockedPrivateMemCount = 0;
       var ragBackend = '本地词法哈希';
       try {
-        final allMemories = await memoryRepository.listMemories(
-          includePrivate: true,
-        );
-        final allNotes = await notesRepository.listNotes();
-        if (!useLocal) {
-          blockedNotesCount = allNotes.length;
-          blockedPrivateMemCount = allMemories.where((m) => m.isPrivate).length;
-        }
-        final memories = useLocal
-            ? allMemories
-            : allMemories.where((m) => !m.isPrivate).toList(growable: false);
-        final corpus = <RagDocument>[
-          for (final m in memories) RagDocument.fromMemory(m),
-        ];
-        if (useLocal) {
-          for (final n in allNotes) {
-            corpus.add(RagDocument.fromNote(n));
-          }
-        }
         String? neuralModelId;
         Future<Float32List?> Function(String text)? neuralEmbedder;
         final embRecord = embeddingModelResolver?.call();
@@ -174,11 +160,57 @@ class HybridRouterEngine implements ResumableChatEngine, ContextualChatEngine {
           }
         }
 
+        // M9e · L2 BGE 语义路由二次判定（仅对未命中 L1 的 L2-simple 生效，不突破任何隐私/离线闸门）
+        if (!forceLocal &&
+            effectiveDecision.ruleLayer == 'L2-simple' &&
+            !(isOfflineResolver?.call() ?? false) &&
+            neuralEmbedder != null &&
+            neuralModelId != null) {
+          final sem = await _semanticRouter.classify(
+            query: message,
+            modelId: neuralModelId,
+            embedder: neuralEmbedder,
+          );
+          if (sem != null && sem.target == RouteTarget.cloud) {
+            effectiveDecision = RouteDecision(
+              target: RouteTarget.cloud,
+              reason: '端侧 BGE 语义路由识别为复杂规划/决策意图，协同云端推理',
+              confidence: (0.70 + sem.margin.clamp(0.0, 0.25)).clamp(0.0, 0.96),
+              latencyUs: effectiveDecision.latencyUs + sem.latencyUs,
+              privacyLocked: false,
+              requiresRedaction: false,
+              complexityScore: sem.cloudSimilarity.clamp(0.0, 1.0),
+              ruleLayer: 'L2-semantic-bge',
+            );
+            effectiveUseLocal = false;
+          }
+        }
+
+        final allMemories = await memoryRepository.listMemories(
+          includePrivate: true,
+        );
+        final allNotes = await notesRepository.listNotes();
+        if (!effectiveUseLocal) {
+          blockedNotesCount = allNotes.length;
+          blockedPrivateMemCount = allMemories.where((m) => m.isPrivate).length;
+        }
+        final memories = effectiveUseLocal
+            ? allMemories
+            : allMemories.where((m) => !m.isPrivate).toList(growable: false);
+        final corpus = <RagDocument>[
+          for (final m in memories) RagDocument.fromMemory(m),
+        ];
+        if (effectiveUseLocal) {
+          for (final n in allNotes) {
+            corpus.add(RagDocument.fromNote(n));
+          }
+        }
+
         final hits = await ragService.searchAsync(
           query: message,
           corpus: corpus,
           topK: 3,
-          includePrivate: useLocal,
+          includePrivate: effectiveUseLocal,
           neuralModelId: neuralModelId,
           neuralEmbedder: neuralEmbedder,
           onCacheBackfill: neuralModelId == null
@@ -212,27 +244,33 @@ class HybridRouterEngine implements ResumableChatEngine, ContextualChatEngine {
       completeRecalled(recalledList);
       completeAudit(
         RoutingAuditRecord(
-          target: decision.target,
-          ruleLayer: decision.ruleLayer,
-          reason: decision.reason,
-          latencyUs: decision.latencyUs,
-          complexityScore: decision.complexityScore,
-          privacyLocked: decision.privacyLocked,
+          target: effectiveDecision.target,
+          ruleLayer: effectiveDecision.ruleLayer,
+          reason: effectiveDecision.reason,
+          latencyUs: effectiveDecision.latencyUs,
+          complexityScore: effectiveDecision.complexityScore,
+          privacyLocked: effectiveDecision.privacyLocked,
           blockedPrivateNotesCount: blockedNotesCount,
           blockedPrivateMemoriesCount: blockedPrivateMemCount,
-          uploadedMemorySnippets: useLocal ? const [] : recalledList,
+          uploadedMemorySnippets: effectiveUseLocal ? const [] : recalledList,
           ragBackend: ragBackend,
         ),
       );
 
       if (isCancelled || controller.isClosed) return;
 
-      final delegate = useLocal ? localEngine : cloudEngine;
+      final outboundMessage = effectiveUseLocal
+          ? message
+          : (effectiveDecision.requiresRedaction
+                ? HybridRouter.redactFinancialPlanningQuery(message)
+                : HybridRouter.maskPiiForCloud(message));
+
+      final delegate = effectiveUseLocal ? localEngine : cloudEngine;
       if (delegate is ContextualChatEngine) {
         innerHandle = delegate.sendMessageWithHistory(
           userId: userId,
           threadId: threadId,
-          message: message,
+          message: outboundMessage,
           memoryContext: recalledList,
           history: history,
         );
@@ -240,7 +278,7 @@ class HybridRouterEngine implements ResumableChatEngine, ContextualChatEngine {
         innerHandle = delegate.sendMessage(
           userId: userId,
           threadId: threadId,
-          message: message,
+          message: outboundMessage,
           memoryContext: recalledList,
         );
       }

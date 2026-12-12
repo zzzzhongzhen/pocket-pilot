@@ -106,7 +106,7 @@ class LocalPromptBuilder {
 ```json
 {"action": "save_note", "content": "要记住的具体内容", "tags": ["标签"]}
 ```
-3. 问答、闲聊、查备忘或给建议时，严禁输出上述 JSON 代码块。
+3. 消费/收支记账（如“今天花了20元买菜”）、问答、闲聊、查备忘或给建议时，严禁输出 save_note JSON 代码块。
 ''';
 
   static String formatNow(DateTime now) {

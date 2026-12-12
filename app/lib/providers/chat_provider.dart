@@ -6,6 +6,7 @@ import '../config/app_config.dart';
 import '../models/calendar_event.dart';
 import '../models/chat_event.dart';
 import '../models/chat_message.dart';
+import '../models/ledger_entry.dart';
 import '../models/local_model_info.dart';
 import '../models/private_note.dart';
 import '../models/routing_audit.dart';
@@ -16,6 +17,7 @@ import '../services/chat_engine.dart';
 import '../services/client_action_coordinator.dart';
 import '../services/hybrid_router.dart';
 import '../services/hybrid_router_engine.dart';
+import '../services/local_intent_extractor.dart';
 import '../services/local_llm_chat_engine.dart';
 import '../services/morning_brief_analyzer.dart';
 import '../services/multi_action_parser.dart';
@@ -23,6 +25,7 @@ import '../services/ocr_analyzer_client.dart';
 import '../services/ocr_repository.dart';
 import '../services/ocr_schedule_parser.dart';
 import '../services/offline_hybrid_rag.dart';
+import '../services/receipt_ocr_parser.dart';
 import '../services/sse_chat_client.dart';
 import '../storage/local_memory_store.dart';
 import 'calendar_provider.dart';
@@ -232,6 +235,50 @@ class ChatNotifier extends Notifier<ChatState> {
         clearError: true,
         clearRetry: true,
       );
+
+      // M9d · 自然语言单句记账快路径：直接写入本地账本，绝不误走私人备忘 save_note
+      final quickLedger = ReceiptOcrParser().tryParseNaturalLedger(text);
+      if (quickLedger != null) {
+        final draft = quickLedger.toDraftEntry(source: LedgerEntrySource.manual);
+        await ref.read(ledgerProvider.notifier).saveEntry(draft);
+        final ledgerState = ref.read(ledgerProvider);
+        final isIncome = draft.type == LedgerEntryType.income;
+        final typeLabel = isIncome ? '收入' : '支出';
+        final budgetHint = (!isIncome && ledgerState.profile.monthlyBudget > 0)
+            ? '\n本月累计支出 ¥${ledgerState.totalExpenseThisMonth.toStringAsFixed(2)}，剩余预算 ¥${ledgerState.remainingBudget.toStringAsFixed(2)}。'
+            : '';
+
+        _updateMessage(
+          assistantId,
+          (msg) => msg.copyWith(
+            text:
+                '已记入账本：$typeLabel **¥${draft.amount.toStringAsFixed(2)}**（${draft.merchant} · ${draft.category}）。$budgetHint\n可在底部「账本」Tab 查看或编辑明细。',
+            isStreaming: false,
+            source: 'local',
+            routeReason: '本地记账快路径，直连账本',
+            routingAudit: const RoutingAuditRecord(
+              target: RouteTarget.local,
+              ruleLayer: 'L1-ledger',
+              reason: '自然语言单句记账，本地直接入账',
+              latencyUs: 0,
+              complexityScore: 0.05,
+              privacyLocked: true,
+            ),
+          ),
+        );
+        state = state.copyWith(connectionState: ChatConnectionState.idle);
+        return;
+      }
+
+      // M9d/M9f · 端侧 GBNF 语法约束意图抽取（当走端侧且本地模型就绪时，先识别待办/记账并直接落地）
+      final handledByGbnf = await _tryLocalGbnfIntentExecution(
+        text: text,
+        assistantId: assistantId,
+      );
+      if (handledByGbnf) {
+        state = state.copyWith(connectionState: ChatConnectionState.idle);
+        return;
+      }
 
       final engine = ref.read(chatEngineProvider);
       final handle = engine is ContextualChatEngine
@@ -805,11 +852,36 @@ class ChatNotifier extends Notifier<ChatState> {
   /// M4d+：离线 Vision OCR + 策略 A 端云分级语义理解 + 写前确定性冲突检测与长期记忆召回（原图永不出端）。
   Future<void> importScreenshotForOcr() async {
     if (state.isBusy || _isSending) return;
-    final sw = Stopwatch()..start();
     try {
       final ocr = await ref.read(ocrRepositoryProvider).pickAndRecognizeText();
       if (ocr.cancelled) return;
+      await processOcrResult(ocr);
+    } catch (err) {
+      state = state.copyWith(errorMessage: '离线截图识别失败：$err');
+    }
+  }
 
+  /// 发送输入框挂载的截图附件（可配用户附言；纯图走离线解析卡片，图文混合走智能分析）。
+  Future<void> sendScreenshotAttachment({
+    required OcrResult ocr,
+    String userPrompt = '',
+  }) async {
+    final trimmedPrompt = userPrompt.trim();
+    if (trimmedPrompt.isNotEmpty) {
+      final ocrText = ocr.text.trim();
+      final combined = ocrText.isEmpty
+          ? trimmedPrompt
+          : '$trimmedPrompt\n\n【附加截图离线识别内容】\n$ocrText';
+      await sendMessage(combined);
+      return;
+    }
+    await processOcrResult(ocr);
+  }
+
+  Future<void> processOcrResult(OcrResult ocr) async {
+    if (state.isBusy || _isSending || ocr.cancelled) return;
+    final sw = Stopwatch()..start();
+    try {
       final now = DateTime.now();
       var draft = OcrScheduleParser.parse(
         ocr.text,
@@ -1349,6 +1421,113 @@ class ChatNotifier extends Notifier<ChatState> {
         ),
       );
     });
+  }
+
+  Future<bool> _tryLocalGbnfIntentExecution({
+    required String text,
+    required String assistantId,
+  }) async {
+    if (text.length < 6 || text.endsWith('？') || text.endsWith('?')) {
+      return false;
+    }
+    final settings = ref.read(settingsProvider);
+    final activeModel = settings.activeModel;
+    if (activeModel == null ||
+        activeModel.status != ModelDownloadStatus.ready ||
+        activeModel.localPath == null) {
+      return false;
+    }
+    final willRunLocal =
+        settings.inferenceMode == InferenceMode.localOnly ||
+        const HybridRouter()
+                .route(text, localModelReady: true)
+                .target ==
+            RouteTarget.local;
+    if (!willRunLocal) return false;
+
+    try {
+      final bridge = ref.read(localLlmBridgeProvider);
+      await bridge.loadModel(
+        modelPath: activeModel.localPath!,
+        nCtx: activeModel.spec.nCtx,
+      );
+      final extracted = await LocalIntentExtractor(bridge).extract(text);
+      if (extracted == null) return false;
+
+      if (extracted.intent == LocalExtractedIntentKind.addReminder &&
+          extracted.title.isNotEmpty) {
+        final created = await ref.read(reminderProvider.notifier).createReminder(
+              ReminderDraft(
+                title: extracted.title,
+                dueDate: extracted.dueDate,
+                notes: text,
+              ),
+              idempotencyKey:
+                  'gbnf-rem-${DateTime.now().microsecondsSinceEpoch}',
+            );
+        if (created == null) return false;
+        final dueStr = extracted.dueDate != null
+            ? '${extracted.dueDate!.month}月${extracted.dueDate!.day}日 '
+                  '${extracted.dueDate!.hour.toString().padLeft(2, '0')}:'
+                  '${extracted.dueDate!.minute.toString().padLeft(2, '0')}'
+            : (extracted.timeRaw.isNotEmpty ? extracted.timeRaw : '未设具体时刻');
+        _updateMessage(
+          assistantId,
+          (msg) => msg.copyWith(
+            text: '已为你创建系统提醒事项：**${created.title}**（时间：$dueStr）。',
+            isStreaming: false,
+            source: 'local',
+            routeReason: '端侧 GBNF 语法约束意图落地',
+            routingAudit: const RoutingAuditRecord(
+              target: RouteTarget.local,
+              ruleLayer: 'L2-local-gbnf',
+              reason: '端侧 GBNF 结构化提取待办并写入系统提醒',
+              latencyUs: 0,
+              complexityScore: 0.20,
+              privacyLocked: true,
+            ),
+          ),
+        );
+        return true;
+      }
+
+      if (extracted.intent == LocalExtractedIntentKind.addLedger &&
+          extracted.amount > 0) {
+        final draft = LedgerEntry(
+          type: LedgerEntryType.expense,
+          amount: extracted.amount,
+          merchant: extracted.title.isNotEmpty ? extracted.title : '日常消费',
+          category: extracted.category,
+          occurredAt: extracted.dueDate ?? DateTime.now(),
+          note: text,
+          source: LedgerEntrySource.manual,
+          createdAt: DateTime.now(),
+        );
+        await ref.read(ledgerProvider.notifier).saveEntry(draft);
+        _updateMessage(
+          assistantId,
+          (msg) => msg.copyWith(
+            text:
+                '已记入账本：支出 **¥${draft.amount.toStringAsFixed(2)}**（${draft.merchant} · ${draft.category}）。',
+            isStreaming: false,
+            source: 'local',
+            routeReason: '端侧 GBNF 语法约束意图落地',
+            routingAudit: const RoutingAuditRecord(
+              target: RouteTarget.local,
+              ruleLayer: 'L2-local-gbnf',
+              reason: '端侧 GBNF 结构化提取消费并写入本地账本',
+              latencyUs: 0,
+              complexityScore: 0.20,
+              privacyLocked: true,
+            ),
+          ),
+        );
+        return true;
+      }
+    } catch (_) {
+      return false;
+    }
+    return false;
   }
 
   /// ADR-2A：用户点击对话流里的「存入私人备忘」确认卡片后写入本地 SQLite。

@@ -9,12 +9,14 @@ class OcrResult {
     required this.text,
     this.lineCount = 0,
     this.confidence = 0.0,
+    this.imagePath = '',
   });
 
   final bool cancelled;
   final String text;
   final int lineCount;
   final double confidence;
+  final String imagePath;
 }
 
 /// M9b · 从 iOS 截屏相册离线提取的单条截图 OCR 载体。
@@ -82,6 +84,7 @@ class MethodChannelOcrRepository implements OcrRepository {
         text: map['text']?.toString() ?? '',
         lineCount: (map['lineCount'] as num?)?.toInt() ?? 0,
         confidence: (map['confidence'] as num?)?.toDouble() ?? 0.0,
+        imagePath: map['thumbnailPath']?.toString() ?? '',
       );
     } on MissingPluginException {
       throw const NativeActionException(

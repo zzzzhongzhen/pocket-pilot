@@ -7,6 +7,7 @@ import '../providers/chat_provider.dart';
 import '../providers/ledger_provider.dart';
 import '../providers/settings_provider.dart';
 import '../services/receipt_ocr_parser.dart';
+import '../widgets/batch_ledger_confirm_sheet.dart';
 import '../widgets/ledger_entry_editor_sheet.dart';
 
 /// M9a · Tab 3「账本」页面（Google App 纯白风格，本地加密账本 + 资金画像 + 拍小票自动填）。
@@ -34,8 +35,31 @@ class _LedgerPageState extends ConsumerState<LedgerPage> {
         enableLocalLlmFallback:
             settings.activeModel?.status.name == 'ready',
       );
-      final parsed = await parser.parse(ocr.text);
+      final batch = await parser.parseBatch(ocr.text);
+      if (!mounted || batch.isEmpty) return;
+
       final ledgerNotifier = ref.read(ledgerProvider.notifier);
+      if (batch.length >= 2) {
+        setState(() => _isParsingOcr = false);
+        final chosen = await showBatchLedgerConfirmSheet(
+          context,
+          items: batch,
+          source: LedgerEntrySource.camera,
+        );
+        if (chosen != null && chosen.isNotEmpty) {
+          for (final entry in chosen) {
+            await ledgerNotifier.saveEntry(entry);
+          }
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(content: Text('已批量写入 ${chosen.length} 笔账单')),
+            );
+          }
+        }
+        return;
+      }
+
+      final parsed = batch.first;
       final dup = parsed.amount > 0
           ? await ledgerNotifier.findDuplicateCandidate(
               amount: parsed.amount,

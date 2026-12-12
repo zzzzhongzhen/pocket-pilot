@@ -45,6 +45,7 @@ class _FakeLocalLlmBridge implements LocalLlmBridge {
     int topK = 40,
     double minP = 0.05,
     double repeatPenalty = 1.12,
+    String? grammar,
   }) async {
     Future<void>.microtask(() {
       _controller.add(NativeLlmEvent(type: 'token', runId: runId, text: '已记下！\n'));

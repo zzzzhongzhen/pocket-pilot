@@ -159,6 +159,7 @@ final class LocalLlmPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
       let topK = Int32((args["topK"] as? Int) ?? 40)
       let minP = Float((args["minP"] as? Double) ?? 0.05)
       let repeatPenalty = Float((args["repeatPenalty"] as? Double) ?? 1.12)
+      let grammar = args["grammar"] as? String
 
       stateLock.lock()
       activeRunId = runId
@@ -177,7 +178,8 @@ final class LocalLlmPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
           topP: topP,
           topK: topK,
           minP: minP,
-          repeatPenalty: repeatPenalty
+          repeatPenalty: repeatPenalty,
+          grammar: grammar
         )
       }
 
@@ -379,7 +381,8 @@ final class LocalLlmPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
     topP: Float,
     topK: Int32,
     minP: Float,
-    repeatPenalty: Float
+    repeatPenalty: Float,
+    grammar: String? = nil
   ) {
     let startTime = Date()
     var firstTokenTime: Date?
@@ -409,6 +412,7 @@ final class LocalLlmPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
         topK: topK,
         minP: minP,
         repeatPenalty: repeatPenalty,
+        grammar: grammar,
         shouldStop: { [weak self] in
           guard let self else { return true }
           self.stateLock.lock()
@@ -595,6 +599,7 @@ private final class LlamaRuntimeBackend {
     topK: Int32,
     minP: Float,
     repeatPenalty: Float,
+    grammar: String? = nil,
     shouldStop: () -> Bool,
     onToken: (String) -> Void
   ) throws -> Int {
@@ -643,10 +648,15 @@ private final class LlamaRuntimeBackend {
       offset = chunkEnd
     }
 
-    // M5a 关键修复 2：构建适配 Qwen2.5 1.5B/3B 小模型的完整采样链（先 top_k/top_p/min_p 裁剪，再施加重罚与低温采样）
+    // M5a 关键修复 2：构建适配 Qwen2.5 1.5B/3B 小模型的完整采样链（先 GBNF 语法掩码，再 top_k/top_p/min_p 裁剪与温度采样）
     let sparams = llama_sampler_chain_default_params()
     let sampler = llama_sampler_chain_init(sparams)
     defer { llama_sampler_free(sampler) }
+    if let grammar, !grammar.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      if let grammarSampler = llama_sampler_init_grammar(vocab, grammar, "root") {
+        llama_sampler_chain_add(sampler, grammarSampler)
+      }
+    }
     if topK > 0 {
       llama_sampler_chain_add(sampler, llama_sampler_init_top_k(topK))
     }

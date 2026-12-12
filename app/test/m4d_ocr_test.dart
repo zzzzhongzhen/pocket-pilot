@@ -90,6 +90,9 @@ void main() {
         // 点击输入框左侧的离线截图识别按钮
         await tester.tap(find.byTooltip('离线截图识别'));
         await tester.pumpAndSettle();
+        expect(find.byKey(const Key('composer_attachment_preview')), findsOneWidget);
+        await tester.tap(find.text('发送'));
+        await tester.pumpAndSettle();
 
         expect(find.textContaining('离线截图解析'), findsOneWidget);
         expect(networkCalls, 0);
@@ -142,6 +145,9 @@ void main() {
         await tester.pumpAndSettle();
 
         await tester.tap(find.byTooltip('离线截图识别'));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('composer_attachment_preview')), findsOneWidget);
+        await tester.tap(find.text('发送'));
         await tester.pumpAndSettle();
 
         // 应展示降级手动编辑提示与可编辑标题输入框
@@ -210,6 +216,9 @@ void main() {
         await tester.pumpAndSettle();
 
         await tester.tap(find.byTooltip('离线截图识别'));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('composer_attachment_preview')), findsOneWidget);
+        await tester.tap(find.text('发送'));
         await tester.pumpAndSettle();
 
         await tester.tap(find.text('写入日历'));
@@ -283,6 +292,9 @@ void main() {
         await tester.pumpAndSettle();
 
         await tester.tap(find.byTooltip('离线截图识别'));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('composer_attachment_preview')), findsOneWidget);
+        await tester.tap(find.text('发送'));
         await tester.pumpAndSettle();
 
         expect(find.textContaining('意图解读：'), findsOneWidget);

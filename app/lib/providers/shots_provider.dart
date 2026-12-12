@@ -143,10 +143,33 @@ class ShotsNotifier extends StateNotifier<ShotsState> {
       var added = 0;
       var skipped = 0;
       final receipts = <ShotMemory>[];
+      final existingList = await _repo.listShots();
+      final byAssetId = <String, ShotMemory>{
+        for (final s in existingList)
+          if (s.assetId != null && s.assetId!.isNotEmpty) s.assetId!: s,
+      };
 
       for (final raw in batch.items) {
-        if (raw.assetId.isNotEmpty &&
-            await _repo.existsByAssetId(raw.assetId)) {
+        final existing = raw.assetId.isNotEmpty ? byAssetId[raw.assetId] : null;
+        if (existing != null) {
+          final reclas = _classifier.classify(raw.ocrText);
+          final needThumbRefresh =
+              raw.thumbnailPath.isNotEmpty &&
+              existing.imagePath != raw.thumbnailPath;
+          final needReclassify =
+              existing.category == ShotCategory.other &&
+              reclas.category != ShotCategory.other;
+          if (needThumbRefresh || needReclassify) {
+            await _repo.upsertShot(
+              existing.copyWith(
+                imagePath: raw.thumbnailPath.isNotEmpty
+                    ? raw.thumbnailPath
+                    : existing.imagePath,
+                category: needReclassify ? reclas.category : existing.category,
+                tags: needReclassify ? reclas.tags : existing.tags,
+              ),
+            );
+          }
           skipped += 1;
           continue;
         }

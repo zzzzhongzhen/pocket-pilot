@@ -84,6 +84,7 @@ abstract interface class LocalLlmBridge {
     int topK = 40,
     double minP = 0.05,
     double repeatPenalty = 1.12,
+    String? grammar,
   });
 
   Future<void> stopGeneration({required String runId});
@@ -151,6 +152,7 @@ class MethodChannelLocalLlmBridge implements LocalLlmBridge {
     int topK = 40,
     double minP = 0.05,
     double repeatPenalty = 1.12,
+    String? grammar,
   }) async {
     await _invoke('startGeneration', {
       'runId': runId,
@@ -161,6 +163,7 @@ class MethodChannelLocalLlmBridge implements LocalLlmBridge {
       'topK': topK,
       'minP': minP,
       'repeatPenalty': repeatPenalty,
+      if (grammar != null && grammar.isNotEmpty) 'grammar': grammar,
     });
   }
 
