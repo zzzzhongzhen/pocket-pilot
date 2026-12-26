@@ -3,6 +3,60 @@ import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../services/speech_repository.dart';
+import 'ledger_provider.dart';
+
+/// 预置高频中英混说热词表：通过 iOS `SFSpeechAudioBufferRecognitionRequest.contextualStrings`
+/// 提升常用币种、开发工具与高频消费词的解码权重。
+const List<String> defaultSpeechContextualStrings = [
+  '美刀',
+  '美元',
+  '人民币',
+  '港币',
+  '日元',
+  '欧元',
+  'Antigravity',
+  'PocketPilot',
+  'Cursor',
+  'Claude',
+  'Gemini',
+  'ChatGPT',
+  'OpenAI',
+  'GitHub',
+  'Flutter',
+  'LangGraph',
+  'Python',
+  'Swift',
+  'Xcode',
+  '瑞幸',
+  '星巴克',
+  '霸王茶姬',
+  '美团',
+  '滴滴',
+  '高德',
+  '盒马',
+  '山姆',
+  '京东',
+  '拼多多',
+];
+
+/// 针对常见中英混说口语同音误认做高安全性的轻量后置纠偏（不伤正常句子）。
+String normalizeSpeechTranscript(String raw) {
+  var text = raw.trim();
+  if (text.isEmpty) return text;
+  text = text.replaceAllMapped(
+    RegExp(r'(\d+(?:\.\d+)?)\s*米刀'),
+    (m) => '${m.group(1)}美刀',
+  );
+  text = text.replaceAll(
+    RegExp(r'\bNT\s*gravity\b', caseSensitive: false),
+    'Antigravity',
+  );
+  text = text.replaceAll(
+    RegExp(r'\banti\s+gravity\b', caseSensitive: false),
+    'Antigravity',
+  );
+  return text;
+}
 
 final speechRepositoryProvider = Provider<SpeechRepository>(
   (ref) => MethodChannelSpeechRepository(),
@@ -92,9 +146,12 @@ class SpeechNotifier extends Notifier<SpeechState> {
           state = state.copyWith(level: ev.level);
         }
       case SpeechEventType.partial:
-        state = state.copyWith(partialText: ev.text, clearError: true);
+        state = state.copyWith(
+          partialText: normalizeSpeechTranscript(ev.text),
+          clearError: true,
+        );
       case SpeechEventType.finalResult:
-        final trimmed = ev.text.trim();
+        final trimmed = normalizeSpeechTranscript(ev.text);
         state = state.copyWith(
           isListening: false,
           level: 0.0,
@@ -183,10 +240,13 @@ class SpeechNotifier extends Notifier<SpeechState> {
     );
 
     try {
+      final hotwords = _buildContextualStrings();
       final res = await _repo.startListening(
         locale: 'zh-CN',
-        preferOnDevice: true,
+        // 仅「仅本地隐私模式」强制离线；端云协同/优先云端放开苹果云端增强识别（中英混说更准）
+        preferOnDevice: requireOnDeviceOnly,
         requireOnDeviceOnly: requireOnDeviceOnly,
+        contextualStrings: hotwords,
       );
       state = state.copyWith(
         isListening: res.started,
@@ -231,6 +291,28 @@ class SpeechNotifier extends Notifier<SpeechState> {
       partialText: '',
       clearError: true,
     );
+  }
+
+  /// 汇总内置中英热词与用户近期账本商户名（去重、限 40 条），喂给 iOS Speech 解码器偏置权重。
+  List<String> _buildContextualStrings() {
+    final seen = <String>{};
+    final result = <String>[];
+    for (final w in defaultSpeechContextualStrings) {
+      if (seen.add(w)) result.add(w);
+    }
+    try {
+      final entries = ref.read(ledgerProvider).entries;
+      for (final e in entries) {
+        final m = e.merchant.trim();
+        if (m.length >= 2 && m.length <= 20 && seen.add(m)) {
+          result.add(m);
+          if (result.length >= 40) break;
+        }
+      }
+    } catch (_) {
+      // 单测未挂载 ledgerProvider 时仅使用默认热词表
+    }
+    return result;
   }
 }
 

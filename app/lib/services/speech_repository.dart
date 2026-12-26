@@ -139,6 +139,7 @@ abstract interface class SpeechRepository {
     String locale = 'zh-CN',
     bool preferOnDevice = true,
     bool requireOnDeviceOnly = false,
+    List<String> contextualStrings = const [],
   });
 
   Future<void> stopListening();
@@ -218,6 +219,7 @@ class MethodChannelSpeechRepository implements SpeechRepository {
     String locale = 'zh-CN',
     bool preferOnDevice = true,
     bool requireOnDeviceOnly = false,
+    List<String> contextualStrings = const [],
   }) async {
     try {
       final raw = await _methodChannel.invokeMethod<Map<Object?, Object?>>(
@@ -226,6 +228,7 @@ class MethodChannelSpeechRepository implements SpeechRepository {
           'locale': locale,
           'preferOnDevice': preferOnDevice,
           'requireOnDeviceOnly': requireOnDeviceOnly,
+          'contextualStrings': contextualStrings,
         },
       );
       final map = raw == null

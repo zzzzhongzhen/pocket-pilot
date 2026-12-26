@@ -125,41 +125,121 @@ class ReceiptOcrParser {
     return [single];
   }
 
-  /// M9d · 自然语言单句记账解析（如 `"今天花了20块钱买菜"` / `"昨晚打车35.5"` / `"收到报销500"`）。
-  /// 命中问答、预算规划或无明确金额时返回 null，避免误拦截正常对话。
-  ReceiptParseResult? tryParseNaturalLedger(String rawText, {DateTime? now}) {
+  /// M9d/M10 · 自然语言多笔口语记账解析：
+  /// - 支持单句单笔（`"今天花了20块钱买菜"`）与单句多笔（`"今天吃饭花了120然后买苹果花了20"`）；
+  /// - 若句子包含问答、规划、提醒/日历/备忘等混合非记账意图，返回空列表交由后续 AI/多意图引擎处理，绝不吞掉第二笔或误截断。
+  List<ReceiptParseResult> tryParseNaturalLedgers(
+    String rawText, {
+    DateTime? now,
+  }) {
     final text = rawText.trim();
-    if (text.isEmpty || text.length > 80) return null;
+    if (text.isEmpty || text.length > 160) return const [];
 
     if (RegExp(
       r'[？?]|多少|几块|吗$|呢$|规划|方案|建议|攻略|预算|对比|分析|怎么|为什么|能否|可不可以|买不买',
     ).hasMatch(text)) {
-      return null;
+      return const [];
     }
+
+    // 若混有明确的非记账动作词（提醒/日历/备忘），交给多意图拆解管线统一生成混合草稿卡
+    if (RegExp(r'提醒我?|日历|日程|预约|开会|备忘|记住|记下.*(?:密码|证件|身份证|护照)').hasMatch(text)) {
+      return const [];
+    }
+
+    final refNow = now ?? DateTime.now();
+    var inheritedOccurredAt = _extractDateTime(text, refNow);
+    if (text.contains('昨天')) {
+      inheritedOccurredAt = refNow.subtract(const Duration(days: 1));
+    } else if (text.contains('前天')) {
+      inheritedOccurredAt = refNow.subtract(const Duration(days: 2));
+    }
+
+    final rawClauses = text
+        .split(RegExp(r'(?:然后|接着|顺便|还有|另外|以及|并且|同时|[，,；;。])+'))
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList(growable: false);
+
+    if (rawClauses.length <= 1) {
+      final single = _parseSingleNaturalLedgerClause(
+        text,
+        now: refNow,
+        fallbackOccurredAt: inheritedOccurredAt,
+      );
+      if (single == null) return const [];
+      return [single];
+    }
+
+    final results = <ReceiptParseResult>[];
+    for (final clause in rawClauses) {
+      // 忽略纯前缀引导语（如“帮我记一下”）
+      if (RegExp(r'^(?:帮我|请)?(?:记一笔账?|记账|记录一下|记一下|今天|昨天|前天)$').hasMatch(clause)) {
+        continue;
+      }
+      final parsed = _parseSingleNaturalLedgerClause(
+        clause,
+        now: refNow,
+        fallbackOccurredAt: inheritedOccurredAt,
+      );
+      if (parsed == null) {
+        // 存在无法归为记账的独立语义子句，整句交由 AI 多意图拆解，避免漏记其他事件
+        return const [];
+      }
+      results.add(parsed);
+    }
+    return results;
+  }
+
+  /// M9d · 自然语言单句记账解析（如 `"今天花了20块钱买菜"` / `"昨晚打车35.5"` / `"收到报销500"`）。
+  /// 仅当整句严格解析出 1 笔账单时返回；多笔或问答/规划/混合意图返回 null，避免吞掉后续金额。
+  ReceiptParseResult? tryParseNaturalLedger(String rawText, {DateTime? now}) {
+    final items = tryParseNaturalLedgers(rawText, now: now);
+    if (items.length != 1) return null;
+    return items.first;
+  }
+
+  ReceiptParseResult? _parseSingleNaturalLedgerClause(
+    String rawClause, {
+    required DateTime now,
+    required DateTime fallbackOccurredAt,
+  }) {
+    final text = rawClause.trim();
+    if (text.isEmpty || text.length > 80) return null;
 
     final isIncome = RegExp(
       r'收入|赚了|收到|到账|发工资|工资|报销|退款|进账',
     ).hasMatch(text);
     final isExpense = RegExp(
-      r'花了|花掉|消费|买了|买菜|付了|支付|支出|充了|充值|请客|打车|外卖|记一笔|记账|开销|花去|花费',
+      r'花了|花掉|消费|买了|买菜|买|付了|支付|支出|充了|充值|请客|打车|外卖|记一笔|记账|开销|花去|花费|吃饭|喝',
     ).hasMatch(text);
     if (!isIncome && !isExpense) return null;
 
-    final amountMatch = RegExp(
+    final amountMatches = RegExp(
       r'(?:[¥￥]\s*(\d{1,6}(?:\.\d{1,2})?)|(\d{1,6}(?:\.\d{1,2})?)\s*(?:块钱|元|块|rmb|RMB)?)',
-    ).firstMatch(text);
-    if (amountMatch == null) return null;
+    ).allMatches(text).where((m) {
+      // 排除明确的时间点数字（如 "10点" / "10:30"）
+      final end = m.end;
+      if (end < text.length && (text[end] == '点' || text[end] == ':' || text[end] == '：' || text[end] == '号' || text[end] == '月' || text[end] == '日')) {
+        return false;
+      }
+      return true;
+    }).toList(growable: false);
+
+    // 单子句内出现多个金额（例如未加连接词的连写多笔），交由上层 AI 拆解，绝不静默丢掉第二笔
+    if (amountMatches.length != 1) return null;
+    final amountMatch = amountMatches.first;
 
     final rawNum = amountMatch.group(1) ?? amountMatch.group(2) ?? '';
     final amount = double.tryParse(rawNum) ?? 0.0;
     if (amount <= 0 || amount >= 1000000) return null;
 
-    final refNow = now ?? DateTime.now();
-    var occurredAt = _extractDateTime(text, refNow);
+    var occurredAt = fallbackOccurredAt;
     if (text.contains('昨天')) {
-      occurredAt = refNow.subtract(const Duration(days: 1));
+      occurredAt = now.subtract(const Duration(days: 1));
     } else if (text.contains('前天')) {
-      occurredAt = refNow.subtract(const Duration(days: 2));
+      occurredAt = now.subtract(const Duration(days: 2));
+    } else if (text.contains('今天')) {
+      occurredAt = _extractDateTime(text, now);
     }
 
     final type = isIncome && !isExpense

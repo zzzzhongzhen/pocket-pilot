@@ -1029,8 +1029,11 @@ final class NativeActionPlugin: NSObject, FlutterPlugin, FlutterStreamHandler, P
 
     let args = call.arguments as? [String: Any] ?? [:]
     let localeId = (args["locale"] as? String) ?? "zh-CN"
-    let preferOnDevice = (args["preferOnDevice"] as? Bool) ?? true
+    let preferOnDevice = (args["preferOnDevice"] as? Bool) ?? false
     let requireOnDeviceOnly = (args["requireOnDeviceOnly"] as? Bool) ?? false
+    let contextualStrings = (args["contextualStrings"] as? [String] ?? [])
+      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+      .filter { !$0.isEmpty }
 
     cleanupSpeechSession()
 
@@ -1082,9 +1085,14 @@ final class NativeActionPlugin: NSObject, FlutterPlugin, FlutterStreamHandler, P
 
     let request = SFSpeechAudioBufferRecognitionRequest()
     request.shouldReportPartialResults = true
-    if useOnDevice {
-      request.requiresOnDeviceRecognition = true
+    request.taskHint = .dictation
+    if !contextualStrings.isEmpty {
+      request.contextualStrings = contextualStrings
     }
+    if #available(iOS 16.0, *) {
+      request.addsPunctuation = true
+    }
+    request.requiresOnDeviceRecognition = useOnDevice
     recognitionRequest = request
 
     let engine = audioEngine ?? AVAudioEngine()

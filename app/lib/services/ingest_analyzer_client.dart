@@ -7,8 +7,16 @@ import '../models/ledger_entry.dart';
 import '../models/shot_memory.dart';
 import '../models/unified_action_draft.dart';
 import 'hybrid_router.dart';
+import 'local_intent_extractor.dart';
 import 'ocr_schedule_parser.dart';
 import 'receipt_ocr_parser.dart';
+
+typedef LocalGbnfDraftExtractorFn =
+    Future<LocalDraftExtractionResult?> Function(
+      String text, {
+      DateTime? now,
+      bool isOcrBatch,
+    });
 
 class ShotsSummaryResult {
   const ShotsSummaryResult({
@@ -35,18 +43,21 @@ abstract interface class IngestAnalyzerClient {
   });
 }
 
-/// M10b · 多模态/多图关联分析客户端：
+/// M10b/M11 · 多模态/多图关联分析客户端：
 /// - 联网且非隐私锁定时调用 `/api/v1/ingest/analyze`（外发前脱敏，严禁传原图）；
-/// - 离线、隐私或云端不可达时自动在端侧确定性拆解并生成可编辑草稿。
+/// - 离线、隐私或云端不可达时：优先使用端侧 Qwen2.5 + 数组 GBNF 语义拆解（标准账单长截图保留确定性表格解析），
+///   端侧模型未就绪时再降级至本地确定性规则兜底。
 class HttpIngestAnalyzerClient implements IngestAnalyzerClient {
   HttpIngestAnalyzerClient({
     String? baseUrl,
     http.Client? httpClient,
+    this.localDraftExtractor,
   }) : _baseUrl = (baseUrl ?? AppConfig.apiBaseUrl).replaceAll(RegExp(r'/$'), ''),
        _client = httpClient ?? http.Client();
 
   final String _baseUrl;
   final http.Client _client;
+  final LocalGbnfDraftExtractorFn? localDraftExtractor;
 
   @override
   Future<IngestAnalysisBundle> analyze({
@@ -101,7 +112,18 @@ class HttpIngestAnalyzerClient implements IngestAnalyzerClient {
           }
         }
       } catch (_) {
-        // 云端不可达或超时时静默降级为端侧确定性拆解
+        // 云端不可达或超时时静默降级为端侧模型/规则拆解
+      }
+    }
+
+    if (localDraftExtractor != null) {
+      final gbnfBundle = await _tryLocalGbnfAnalyze(
+        texts: cleaned,
+        userPrompt: userPrompt,
+        now: refNow,
+      );
+      if (gbnfBundle != null && gbnfBundle.drafts.isNotEmpty) {
+        return gbnfBundle;
       }
     }
 
@@ -109,6 +131,93 @@ class HttpIngestAnalyzerClient implements IngestAnalyzerClient {
       texts: cleaned,
       userPrompt: userPrompt,
       now: refNow,
+    );
+  }
+
+  Future<IngestAnalysisBundle?> _tryLocalGbnfAnalyze({
+    required List<String> texts,
+    required String userPrompt,
+    required DateTime now,
+  }) async {
+    final extractor = localDraftExtractor;
+    if (extractor == null) return null;
+
+    final receiptParser = ReceiptOcrParser();
+    final drafts = <UnifiedActionDraft>[];
+    final nonReceiptSegments = <String>[];
+
+    for (var i = 0; i < texts.length; i++) {
+      final raw = texts[i];
+      if (ReceiptOcrParser.isReceiptOrPaymentText(raw)) {
+        final batch = await receiptParser.parseBatch(raw, now: now);
+        for (final item in batch) {
+          drafts.add(
+            UnifiedActionDraft(
+              id: 'local_rcpt_${i}_${drafts.length}',
+              kind: UnifiedActionKind.ledger,
+              title: item.merchant,
+              amount: item.amount,
+              category: item.category,
+              isIncome: item.type == LedgerEntryType.income,
+              startTime: item.occurredAt,
+              location: item.address,
+              notes: item.note,
+              sourceIndices: [i + 1],
+            ),
+          );
+        }
+      } else {
+        nonReceiptSegments.add(
+          texts.length > 1 ? '[素材#${i + 1}]\n$raw' : raw,
+        );
+      }
+    }
+
+    if (nonReceiptSegments.isNotEmpty) {
+      final combined = [
+        if (userPrompt.trim().isNotEmpty) '用户补充：${userPrompt.trim()}',
+        ...nonReceiptSegments,
+      ].join('\n\n');
+      final clipped =
+          combined.length > 1200 ? combined.substring(0, 1200) : combined;
+      try {
+        final extracted = await extractor(
+          clipped,
+          now: now,
+          isOcrBatch: true,
+        );
+        if (extracted != null && extracted.hasActionableDrafts) {
+          for (final d in extracted.drafts) {
+            drafts.add(
+              UnifiedActionDraft(
+                id: 'local_gbnf_${drafts.length}',
+                kind: d.kind,
+                title: d.title,
+                amount: d.amount,
+                category: d.category,
+                isIncome: d.isIncome,
+                startTime: d.startTime,
+                endTime: d.endTime,
+                location: d.location,
+                notes: d.notes,
+                sourceIndices: const [1],
+              ),
+            );
+          }
+        }
+      } catch (_) {
+        // 端侧推理失败时由外层兜底规则接管
+      }
+    }
+
+    if (drafts.isEmpty) return null;
+    return IngestAnalysisBundle(
+      relation: texts.length <= 1
+          ? IngestRelation.single
+          : IngestRelation.separate,
+      relationReason: '端侧 Qwen + 数组 GBNF 离线语义拆解（可编辑后确认入库）',
+      summary: '端侧模型已为你拆解出 ${drafts.length} 条可编辑记录，确认后一键入库：',
+      drafts: drafts,
     );
   }
 

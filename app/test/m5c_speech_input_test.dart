@@ -26,7 +26,9 @@ class _TestSpeechRepository implements SpeechRepository {
   final StreamController<SpeechEvent> controller =
       StreamController<SpeechEvent>.broadcast();
 
+  bool? lastPreferOnDevice;
   bool? lastRequireOnDeviceOnly;
+  List<String> lastContextualStrings = const [];
   int startCount = 0;
   int stopCount = 0;
   int cancelCount = 0;
@@ -52,9 +54,12 @@ class _TestSpeechRepository implements SpeechRepository {
     String locale = 'zh-CN',
     bool preferOnDevice = true,
     bool requireOnDeviceOnly = false,
+    List<String> contextualStrings = const [],
   }) async {
     startCount += 1;
+    lastPreferOnDevice = preferOnDevice;
     lastRequireOnDeviceOnly = requireOnDeviceOnly;
+    lastContextualStrings = contextualStrings;
     if (permission != SpeechPermissionStatus.granted) {
       throw const SpeechException('PERMISSION_DENIED', '未授予麦克风或语音识别权限。');
     }
@@ -133,7 +138,10 @@ void main() {
           .toggleListening(requireOnDeviceOnly: true);
 
       expect(repo.startCount, 1);
+      expect(repo.lastPreferOnDevice, isTrue);
       expect(repo.lastRequireOnDeviceOnly, isTrue);
+      expect(repo.lastContextualStrings, contains('Antigravity'));
+      expect(repo.lastContextualStrings, contains('美刀'));
       expect(container.read(speechProvider).isListening, isTrue);
 
       repo.controller.add(const SpeechEvent.partial('明天上午九点'));
@@ -144,6 +152,35 @@ void main() {
       expect(repo.cancelCount, 1);
       expect(container.read(speechProvider).isListening, isFalse);
       expect(container.read(speechProvider).partialText, isEmpty);
+    });
+
+    test('端云协同模式放开苹果云端增强识别，并自动纠偏常见口语同音错词', () async {
+      final repo = _TestSpeechRepository(
+        permission: SpeechPermissionStatus.granted,
+      );
+      final container = ProviderContainer(
+        overrides: [
+          speechRepositoryProvider.overrideWithValue(repo),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      await container
+          .read(speechProvider.notifier)
+          .toggleListening(requireOnDeviceOnly: false);
+
+      expect(repo.lastPreferOnDevice, isFalse);
+      expect(repo.lastRequireOnDeviceOnly, isFalse);
+      expect(repo.lastContextualStrings, isNotEmpty);
+
+      repo.controller.add(
+        const SpeechEvent.finalResult('订阅 NT gravity 花了 20米刀'),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(
+        container.read(speechProvider).finalText,
+        '订阅 Antigravity 花了 20美刀',
+      );
     });
 
     testWidgets('HomeChatPage 语音流式转写确认后直接发送，拒权时展示系统设置引导', (

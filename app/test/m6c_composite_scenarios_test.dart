@@ -102,6 +102,7 @@ class _IdleSpeechRepo implements SpeechRepository {
     String locale = 'zh-CN',
     bool preferOnDevice = true,
     bool requireOnDeviceOnly = false,
+    List<String> contextualStrings = const [],
   }) async => const SpeechStartResult(started: true, onDevice: true);
 
   @override

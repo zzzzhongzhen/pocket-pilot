@@ -144,6 +144,32 @@ void main() {
       expect(question, isNull);
     });
 
+    test('tryParseNaturalLedgers splits multi-expense sentence accurately and skips mixed intents', () {
+      final parser = ReceiptOcrParser();
+      final items = parser.tryParseNaturalLedgers(
+        '今天吃饭花了120然后买苹果花了20',
+        now: DateTime(2026, 12, 18, 20, 10),
+      );
+      expect(items, hasLength(2));
+      expect(items[0].merchant, '吃饭');
+      expect(items[0].amount, 120.0);
+      expect(items[0].category, '餐饮');
+      expect(items[1].merchant, '买苹果');
+      expect(items[1].amount, 20.0);
+
+      // 单笔入口对多笔句必须返回 null，绝不静默吞掉第二笔
+      expect(
+        parser.tryParseNaturalLedger('今天吃饭花了120然后买苹果花了20'),
+        isNull,
+      );
+
+      // 混合“记账 + 提醒”交给多意图拆解管线，不被纯记账快路径误吞
+      expect(
+        parser.tryParseNaturalLedgers('今天吃饭花了120，明天7点提醒我改简历'),
+        isEmpty,
+      );
+    });
+
     testWidgets('LedgerPage batch scan sheet lets user uncheck one and save others', (
       tester,
     ) async {
@@ -216,20 +242,29 @@ void main() {
 
       expect(fakeEngine.called, isFalse);
 
-      final entries = await ledgerStore.listEntries();
-      expect(entries.length, 1);
-      expect(entries.first.amount, 20.0);
-      expect(entries.first.merchant, '买菜');
-      expect(entries.first.category, '餐饮');
-
       final notes = await notesStore.listNotes();
       expect(notes, isEmpty);
 
       final messages = container.read(chatProvider).messages;
       final assistantMsg = messages.last;
       expect(assistantMsg.noteDraft, isNull);
-      expect(assistantMsg.text, contains('已记入账本'));
-      expect(assistantMsg.text, contains('¥20.00'));
+      final bundle = assistantMsg.unifiedDraftBundle;
+      expect(bundle, isNotNull);
+      expect(bundle!.drafts, hasLength(1));
+      expect(bundle.drafts.first.amount, 20.0);
+      expect(bundle.drafts.first.title, '买菜');
+      expect(bundle.drafts.first.category, '餐饮');
+
+      // 用户点击草稿卡确认后真正入账
+      await container
+          .read(chatProvider.notifier)
+          .commitUnifiedDrafts(assistantMsg.id, bundle.drafts);
+
+      final entries = await ledgerStore.listEntries();
+      expect(entries.length, 1);
+      expect(entries.first.amount, 20.0);
+      expect(entries.first.merchant, '买菜');
+      expect(entries.first.category, '餐饮');
     });
 
     test('HybridRouter routes travel + budget advice query to cloud', () {

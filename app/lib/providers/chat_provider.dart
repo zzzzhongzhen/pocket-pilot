@@ -42,9 +42,28 @@ final briefWeatherClientProvider = Provider<BriefWeatherClient>(
   (ref) => HttpBriefWeatherClient(),
 );
 
-final ingestAnalyzerClientProvider = Provider<IngestAnalyzerClient>(
-  (ref) => HttpIngestAnalyzerClient(),
-);
+final ingestAnalyzerClientProvider = Provider<IngestAnalyzerClient>((ref) {
+  return HttpIngestAnalyzerClient(
+    localDraftExtractor: (text, {now, isOcrBatch = false}) async {
+      final activeModel = ref.read(settingsProvider).activeModel;
+      if (activeModel == null ||
+          activeModel.status != ModelDownloadStatus.ready ||
+          activeModel.localPath == null) {
+        return null;
+      }
+      final bridge = ref.read(localLlmBridgeProvider);
+      await bridge.loadModel(
+        modelPath: activeModel.localPath!,
+        nCtx: activeModel.spec.nCtx,
+      );
+      return LocalIntentExtractor(bridge).extractDrafts(
+        text,
+        now: now,
+        isOcrBatch: isOcrBatch,
+      );
+    },
+  );
+});
 
 final ocrRepositoryProvider = Provider<OcrRepository>(
   (ref) => MethodChannelOcrRepository(),
@@ -242,41 +261,17 @@ class ChatNotifier extends Notifier<ChatState> {
         clearRetry: true,
       );
 
-      // M9d · 自然语言单句记账快路径：直接写入本地账本，绝不误走私人备忘 save_note
-      final quickLedger = ReceiptOcrParser().tryParseNaturalLedger(text);
-      if (quickLedger != null) {
-        final draft = quickLedger.toDraftEntry(source: LedgerEntrySource.manual);
-        await ref.read(ledgerProvider.notifier).saveEntry(draft);
-        final ledgerState = ref.read(ledgerProvider);
-        final isIncome = draft.type == LedgerEntryType.income;
-        final typeLabel = isIncome ? '收入' : '支出';
-        final budgetHint = (!isIncome && ledgerState.profile.monthlyBudget > 0)
-            ? '\n本月累计支出 ¥${ledgerState.totalExpenseThisMonth.toStringAsFixed(2)}，剩余预算 ¥${ledgerState.remainingBudget.toStringAsFixed(2)}。'
-            : '';
-
-        _updateMessage(
-          assistantId,
-          (msg) => msg.copyWith(
-            text:
-                '已记入账本：$typeLabel **¥${draft.amount.toStringAsFixed(2)}**（${draft.merchant} · ${draft.category}）。$budgetHint\n可在底部「账本」Tab 查看或编辑明细。',
-            isStreaming: false,
-            source: 'local',
-            routeReason: '本地记账快路径，直连账本',
-            routingAudit: const RoutingAuditRecord(
-              target: RouteTarget.local,
-              ruleLayer: 'L1-ledger',
-              reason: '自然语言单句记账，本地直接入账',
-              latencyUs: 0,
-              complexityScore: 0.05,
-              privacyLocked: true,
-            ),
-          ),
-        );
+      // M11 · 治本方案：优先由端侧 Qwen2.5 + 数组版 GBNF 做真正语义理解（不再由脆弱正则抢跑拦截口语）
+      final handledByGbnf = await _tryLocalGbnfIntentExecution(
+        text: text,
+        assistantId: assistantId,
+      );
+      if (handledByGbnf) {
         state = state.copyWith(connectionState: ChatConnectionState.idle);
         return;
       }
 
-      // M10b · 一大段长话多意图抽取（优先保留 MultiActionParser 复合句兼容，其余长话弹出四合一可编辑草稿卡）
+      // M10b · 联网多意图/长文本协同拆解（优先保留 MultiActionParser 复合句兼容，其余弹出四合一可编辑草稿卡）
       if (MultiActionParser.tryParseFromUserText(text) == null &&
           _looksLikeLongMultiIngest(text)) {
         final mode = ref.read(settingsProvider).inferenceMode;
@@ -302,14 +297,61 @@ class ChatNotifier extends Notifier<ChatState> {
         }
       }
 
-      // M9d/M9f · 端侧 GBNF 语法约束意图抽取（当走端侧且本地模型就绪时，先识别待办/记账并直接落地）
-      final handledByGbnf = await _tryLocalGbnfIntentExecution(
-        text: text,
-        assistantId: assistantId,
-      );
-      if (handledByGbnf) {
-        state = state.copyWith(connectionState: ChatConnectionState.idle);
-        return;
+      // M11 · 无本地模型时的兜底路径：仅当端侧 GGUF 未下载时，对明确口语记账弹出可编辑草稿卡（避免误走私人备忘）
+      final activeModelReady =
+          ref.read(settingsProvider).activeModel?.status ==
+              ModelDownloadStatus.ready &&
+          ref.read(settingsProvider).activeModel?.localPath != null;
+      if (!activeModelReady) {
+        final fallbackLedgers = ReceiptOcrParser().tryParseNaturalLedgers(text);
+        if (fallbackLedgers.isNotEmpty) {
+          final totalAmount = fallbackLedgers.fold<double>(
+            0.0,
+            (sum, item) => sum + item.amount,
+          );
+          final bundle = IngestAnalysisBundle(
+            relation: fallbackLedgers.length == 1
+                ? IngestRelation.single
+                : IngestRelation.separate,
+            relationReason: '本地模型未下载，已通过离线规则兜底拆出可编辑账单草稿。',
+            summary: fallbackLedgers.length == 1
+                ? '已为你提取 1 笔账单（¥${totalAmount.toStringAsFixed(2)}），确认或编辑后入库：'
+                : '已为你拆出 ${fallbackLedgers.length} 笔账单（合计 ¥${totalAmount.toStringAsFixed(2)}），核对或编辑后点击确认入库：',
+            drafts: [
+              for (var i = 0; i < fallbackLedgers.length; i++)
+                UnifiedActionDraft(
+                  id: 'fallback_ledger_$i',
+                  kind: UnifiedActionKind.ledger,
+                  title: fallbackLedgers[i].merchant,
+                  amount: fallbackLedgers[i].amount,
+                  category: fallbackLedgers[i].category,
+                  isIncome: fallbackLedgers[i].type == LedgerEntryType.income,
+                  startTime: fallbackLedgers[i].occurredAt,
+                  notes: fallbackLedgers[i].note,
+                ),
+            ],
+          );
+          _updateMessage(
+            assistantId,
+            (msg) => msg.copyWith(
+              text: bundle.summary,
+              isStreaming: false,
+              source: 'local',
+              routeReason: '离线规则记账兜底（未下载本地模型）',
+              unifiedDraftBundle: bundle,
+              routingAudit: const RoutingAuditRecord(
+                target: RouteTarget.local,
+                ruleLayer: 'L1-ledger-fallback',
+                reason: '本地模型未就绪，规则兜底拆出可编辑账单草稿',
+                latencyUs: 0,
+                complexityScore: 0.10,
+                privacyLocked: true,
+              ),
+            ),
+          );
+          state = state.copyWith(connectionState: ChatConnectionState.idle);
+          return;
+        }
       }
 
       final engine = ref.read(chatEngineProvider);
@@ -1623,24 +1665,28 @@ class ChatNotifier extends Notifier<ChatState> {
   }
 
   static bool _looksLikeLongMultiIngest(String text) {
-    if (text.length < 26) return false;
+    if (text.length < 14) return false;
     if (RegExp(r'[？?]|怎么|为什么|规划|攻略|推荐|对比|分析|吗$|呢$').hasMatch(text)) {
       return false;
     }
     var signals = 0;
-    if (RegExp(r'\d+(?:\.\d+)?\s*(?:块钱|元|块|¥|￥)').hasMatch(text)) signals++;
+    if (RegExp(r'(?:花了|消费|买了|付了|支出|收入|报销|¥|￥|\d+(?:\.\d+)?\s*(?:块钱|元|块))')
+        .hasMatch(text)) {
+      signals++;
+    }
     if (RegExp(r'今天|明天|后天|下周|周[一二三四五六日天]|\d{1,2}[:：点]').hasMatch(text)) {
       signals++;
     }
-    if (RegExp(r'提醒|备忘|记住|顺便记|顺便|还有|另外').hasMatch(text)) signals++;
-    return signals >= 2;
+    if (RegExp(r'提醒|备忘|记住|顺便记|顺便|还有|另外|然后').hasMatch(text)) signals++;
+    if (text.length >= 26) return signals >= 2;
+    return signals >= 3;
   }
 
   Future<bool> _tryLocalGbnfIntentExecution({
     required String text,
     required String assistantId,
   }) async {
-    if (text.length < 6 || text.endsWith('？') || text.endsWith('?')) {
+    if (LocalIntentExtractor.shouldSkipDraftExtraction(text)) {
       return false;
     }
     final settings = ref.read(settingsProvider);
@@ -1659,88 +1705,49 @@ class ChatNotifier extends Notifier<ChatState> {
     if (!willRunLocal) return false;
 
     try {
+      final sw = Stopwatch()..start();
       final bridge = ref.read(localLlmBridgeProvider);
       await bridge.loadModel(
         modelPath: activeModel.localPath!,
         nCtx: activeModel.spec.nCtx,
       );
-      final extracted = await LocalIntentExtractor(bridge).extract(text);
-      if (extracted == null) return false;
+      final extracted = await LocalIntentExtractor(bridge).extractDrafts(text);
+      sw.stop();
+      if (extracted == null || !extracted.hasActionableDrafts) return false;
 
-      if (extracted.intent == LocalExtractedIntentKind.addReminder &&
-          extracted.title.isNotEmpty) {
-        final created = await ref.read(reminderProvider.notifier).createReminder(
-              ReminderDraft(
-                title: extracted.title,
-                dueDate: extracted.dueDate,
-                notes: text,
-              ),
-              idempotencyKey:
-                  'gbnf-rem-${DateTime.now().microsecondsSinceEpoch}',
-            );
-        if (created == null) return false;
-        final dueStr = extracted.dueDate != null
-            ? '${extracted.dueDate!.month}月${extracted.dueDate!.day}日 '
-                  '${extracted.dueDate!.hour.toString().padLeft(2, '0')}:'
-                  '${extracted.dueDate!.minute.toString().padLeft(2, '0')}'
-            : (extracted.timeRaw.isNotEmpty ? extracted.timeRaw : '未设具体时刻');
-        _updateMessage(
-          assistantId,
-          (msg) => msg.copyWith(
-            text: '已为你创建系统提醒事项：**${created.title}**（时间：$dueStr）。',
-            isStreaming: false,
-            source: 'local',
-            routeReason: '端侧 GBNF 语法约束意图落地',
-            routingAudit: const RoutingAuditRecord(
-              target: RouteTarget.local,
-              ruleLayer: 'L2-local-gbnf',
-              reason: '端侧 GBNF 结构化提取待办并写入系统提醒',
-              latencyUs: 0,
-              complexityScore: 0.20,
-              privacyLocked: true,
-            ),
+      final drafts = extracted.drafts;
+      final bundle = IngestAnalysisBundle(
+        relation: drafts.length == 1
+            ? IngestRelation.single
+            : IngestRelation.separate,
+        relationReason: '端侧 Qwen + 数组 GBNF 语义理解拆解（核对无误后点击确认落库）',
+        summary: drafts.length == 1
+            ? '端侧模型已为你整理 1 条可编辑草稿，确认后一键入库：'
+            : '端侧模型已为你拆解出 ${drafts.length} 条可编辑草稿，确认后一键入库：',
+        drafts: drafts,
+      );
+      _updateMessage(
+        assistantId,
+        (msg) => msg.copyWith(
+          text: bundle.summary,
+          isStreaming: false,
+          source: 'local',
+          routeReason: '端侧 Qwen + 数组 GBNF 语义拆解',
+          unifiedDraftBundle: bundle,
+          routingAudit: RoutingAuditRecord(
+            target: RouteTarget.local,
+            ruleLayer: 'L2-local-gbnf-array',
+            reason: '端侧数组 GBNF 拆解出 ${drafts.length} 条结构化草稿待用户确认',
+            latencyUs: sw.elapsedMicroseconds,
+            complexityScore: 0.25,
+            privacyLocked: true,
           ),
-        );
-        return true;
-      }
-
-      if (extracted.intent == LocalExtractedIntentKind.addLedger &&
-          extracted.amount > 0) {
-        final draft = LedgerEntry(
-          type: LedgerEntryType.expense,
-          amount: extracted.amount,
-          merchant: extracted.title.isNotEmpty ? extracted.title : '日常消费',
-          category: extracted.category,
-          occurredAt: extracted.dueDate ?? DateTime.now(),
-          note: text,
-          source: LedgerEntrySource.manual,
-          createdAt: DateTime.now(),
-        );
-        await ref.read(ledgerProvider.notifier).saveEntry(draft);
-        _updateMessage(
-          assistantId,
-          (msg) => msg.copyWith(
-            text:
-                '已记入账本：支出 **¥${draft.amount.toStringAsFixed(2)}**（${draft.merchant} · ${draft.category}）。',
-            isStreaming: false,
-            source: 'local',
-            routeReason: '端侧 GBNF 语法约束意图落地',
-            routingAudit: const RoutingAuditRecord(
-              target: RouteTarget.local,
-              ruleLayer: 'L2-local-gbnf',
-              reason: '端侧 GBNF 结构化提取消费并写入本地账本',
-              latencyUs: 0,
-              complexityScore: 0.20,
-              privacyLocked: true,
-            ),
-          ),
-        );
-        return true;
-      }
+        ),
+      );
+      return true;
     } catch (_) {
       return false;
     }
-    return false;
   }
 
   /// ADR-2A：用户点击对话流里的「存入私人备忘」确认卡片后写入本地 SQLite。

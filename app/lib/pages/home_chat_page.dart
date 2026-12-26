@@ -16,7 +16,6 @@ import '../providers/shots_provider.dart';
 import '../providers/speech_provider.dart';
 import '../services/clipboard_intent_detector.dart';
 import '../services/deep_link_service.dart';
-import '../services/demo_scenario_seeder.dart';
 import '../services/message_display_sanitizer.dart';
 import '../services/morning_brief_analyzer.dart';
 import '../services/ocr_repository.dart';
@@ -560,20 +559,9 @@ class _HomeChatPageState extends ConsumerState<HomeChatPage>
             Expanded(
               child: chatState.messages.isEmpty
                   ? _WelcomeEmptyView(
-                      mode: mode,
                       isBusy: chatState.isBusy,
                       onOpenShots: () => widget.onSwitchTab?.call(1),
                       onOpenLedger: () => widget.onSwitchTab?.call(2),
-                      onBudgetPlan: () => ref
-                          .read(chatProvider.notifier)
-                          .sendMessage(
-                            DemoScenarioSeeder.highlightBudgetPrompt,
-                          ),
-                      onPrivacyQuery: () => ref
-                          .read(chatProvider.notifier)
-                          .sendMessage(
-                            DemoScenarioSeeder.highlightPrivacyPrompt,
-                          ),
                       onVoiceNote: () => ref
                           .read(speechProvider.notifier)
                           .toggleListening(
@@ -2166,22 +2154,16 @@ class _AssistantCockpitHeader extends StatelessWidget {
 
 class _WelcomeEmptyView extends StatelessWidget {
   const _WelcomeEmptyView({
-    required this.mode,
     required this.isBusy,
     required this.onOpenShots,
     required this.onOpenLedger,
-    required this.onBudgetPlan,
-    required this.onPrivacyQuery,
     required this.onVoiceNote,
     required this.onQuickMemo,
   });
 
-  final InferenceMode mode;
   final bool isBusy;
   final VoidCallback onOpenShots;
   final VoidCallback onOpenLedger;
-  final VoidCallback onBudgetPlan;
-  final VoidCallback onPrivacyQuery;
   final VoidCallback onVoiceNote;
   final VoidCallback onQuickMemo;
 
@@ -2200,128 +2182,6 @@ class _WelcomeEmptyView extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
             children: [
-              Padding(
-                padding: const EdgeInsets.only(left: 2, bottom: 8),
-                child: Text(
-                  '端云协同 · 隐私与预算对比体验',
-                  style: theme.textTheme.labelMedium?.copyWith(
-                    color: colors.onSurfaceVariant,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.only(bottom: 12),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Material(
-                        color: colors.surface,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(14),
-                          side: BorderSide(color: colors.outlineVariant),
-                        ),
-                        child: InkWell(
-                          borderRadius: BorderRadius.circular(14),
-                          onTap: isBusy ? null : onPrivacyQuery,
-                          child: Padding(
-                            padding: const EdgeInsets.all(12),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Row(
-                                  children: [
-                                    const Icon(
-                                      Icons.verified_user_outlined,
-                                      size: 16,
-                                      color: Color(0xFF137333),
-                                    ),
-                                    const SizedBox(width: 5),
-                                    Expanded(
-                                      child: Text(
-                                        '端侧隐私秒查',
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: theme.textTheme.titleSmall
-                                            ?.copyWith(
-                                              fontWeight: FontWeight.w700,
-                                              color: const Color(0xFF137333),
-                                            ),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                                const SizedBox(height: 4),
-                                Text(
-                                  '查备用金/门禁 · 0 上传',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: theme.textTheme.labelSmall?.copyWith(
-                                    color: colors.onSurfaceVariant,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Material(
-                        color: colors.surface,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(14),
-                          side: BorderSide(color: colors.outlineVariant),
-                        ),
-                        child: InkWell(
-                          borderRadius: BorderRadius.circular(14),
-                          onTap: isBusy ? null : onBudgetPlan,
-                          child: Padding(
-                            padding: const EdgeInsets.all(12),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Row(
-                                  children: [
-                                    Icon(
-                                      Icons.route_outlined,
-                                      size: 16,
-                                      color: colors.primary,
-                                    ),
-                                    const SizedBox(width: 5),
-                                    Expanded(
-                                      child: Text(
-                                        '端云预算出行',
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: theme.textTheme.titleSmall
-                                            ?.copyWith(
-                                              fontWeight: FontWeight.w700,
-                                              color: colors.primary,
-                                            ),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                                const SizedBox(height: 4),
-                                Text(
-                                  '结合截忆攻略 · 不超支校验',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: theme.textTheme.labelSmall?.copyWith(
-                                    color: colors.onSurfaceVariant,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
               Padding(
                 padding: const EdgeInsets.only(left: 2, bottom: 10),
                 child: Text(
